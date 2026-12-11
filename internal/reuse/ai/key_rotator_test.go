@@ -281,6 +281,40 @@ func TestGeminiTextStreamEmitsIncrementalChunks(t *testing.T) {
 	}
 }
 
+func TestGeminiStreamContinuesOnMaxTokens(t *testing.T) {
+	provider := NewGeminiProvider([]string{"test-key"}, "gemini-3.5-flash-lite")
+	calls := 0
+	provider.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		var body string
+		if calls == 1 {
+			body = "data: {\"candidates\":[{\"finishReason\":\"MAX_TOKENS\",\"content\":{\"parts\":[{\"text\":\"Part one \"}]}}]}\n\n"
+		} else {
+			body = "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"part two.\"}]}}]}"
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})}
+
+	var chunks []string
+	answer, err := provider.GenerateTextStream(context.Background(), "system", "question", func(chunk string) {
+		chunks = append(chunks, chunk)
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if answer != "Part one part two." {
+		t.Fatalf("expected seamless continuation, got %q", answer)
+	}
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chunks (initial + continuation), got %v", chunks)
+	}
+}
+
 func TestOrchestrator_RequiresConfiguredProvider(t *testing.T) {
 	orch := NewOrchestrator([]string{}, []string{}, []string{})
 	ctx := context.Background()

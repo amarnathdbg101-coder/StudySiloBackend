@@ -203,6 +203,7 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 		}
 
 		var answer strings.Builder
+		var lastFinishReason string
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 4096), 1024*1024)
 		for scanner.Scan() {
@@ -231,6 +232,9 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 			if len(event.Candidates) == 0 {
 				continue
 			}
+			if fr := strings.TrimSpace(event.Candidates[0].FinishReason); fr != "" {
+				lastFinishReason = fr
+			}
 			for _, part := range event.Candidates[0].Content.Parts {
 				if part.Text == "" {
 					continue
@@ -242,11 +246,42 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 			}
 		}
 		resp.Body.Close()
-		if err := scanner.Err(); err != nil {
-			return answer.String(), fmt.Errorf("Gemini stream interrupted: %w", err)
+		scanErr := scanner.Err()
+
+		// If stream interrupted before any token arrived, try next candidate model
+		if scanErr != nil && answer.Len() == 0 {
+			lastErr = fmt.Errorf("gemini stream interrupted before output (%s): %w", mod, scanErr)
+			continue
+		}
+
+		// If stream was interrupted mid-response or hit MAX_TOKENS, seamlessly continue once
+		if (scanErr != nil || lastFinishReason == "MAX_TOKENS") && answer.Len() > 0 {
+			partial := answer.String()
+			tail := partial
+			if len(tail) > 300 {
+				tail = tail[len(tail)-300:]
+			}
+			contPrompt := fmt.Sprintf(
+				"%s\n\n[SYSTEM CONTINUATION: Your previous response stopped mid-way. Continue seamlessly from the exact point where this ended without repeating anything:\n\"\"\"%s\"\"\"]",
+				userPrompt,
+				tail,
+			)
+			if contText, contErr := g.GenerateText(ctx, systemPrompt, contPrompt); contErr == nil && strings.TrimSpace(contText) != "" {
+				answer.WriteString(contText)
+				if onChunk != nil {
+					onChunk(contText)
+				}
+				g.rotator.MarkSuccess(key)
+				return answer.String(), nil
+			}
+		}
+
+		if scanErr != nil {
+			return answer.String(), fmt.Errorf("Gemini stream interrupted: %w", scanErr)
 		}
 		if answer.Len() == 0 {
-			return "", errors.New("empty streaming response from Gemini")
+			lastErr = fmt.Errorf("empty streaming response from Gemini (%s, finishReason=%s)", mod, lastFinishReason)
+			continue
 		}
 		g.rotator.MarkSuccess(key)
 		return answer.String(), nil
