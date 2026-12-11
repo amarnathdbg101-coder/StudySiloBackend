@@ -71,6 +71,17 @@ func EnsureSchemaColumns(pool *pgxpool.Pool) error {
 			updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_chat_sessions_user_updated ON chat_sessions(user_id, updated_at DESC);`,
+		`ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS reference_images JSONB NOT NULL DEFAULT '[]'::jsonb;`,
+		`CREATE TABLE IF NOT EXISTS ai_image_cache (
+			query_hash VARCHAR(64) PRIMARY KEY,
+			canonical_query TEXT NOT NULL,
+			keywords TEXT[] NOT NULL DEFAULT '{}',
+			images JSONB NOT NULL DEFAULT '[]'::jsonb,
+			hit_count INT NOT NULL DEFAULT 1,
+			last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+			created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+		);`,
+		`CREATE INDEX IF NOT EXISTS idx_ai_image_cache_keywords_gin ON ai_image_cache USING GIN(keywords);`,
 		`CREATE TABLE IF NOT EXISTS mind_maps (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

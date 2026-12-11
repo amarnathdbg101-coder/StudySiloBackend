@@ -27,6 +27,7 @@ type Config struct {
 	OpenAIAPIKeys  []string
 	ClaudeAPIKeys  []string
 	SerperAPIKey   string
+	SerperAPIKeys  []string
 }
 
 var (
@@ -132,6 +133,7 @@ func MustLoad() Config {
 			OpenAIAPIKeys:  parseCommaList(getEnvFallback("OPENAI_API_KEYS", "OPENAI_API_KEY")),
 			ClaudeAPIKeys:  parseCommaList(getEnvFallback("CLAUDE_API_KEYS", "CLAUDE_API_KEY")),
 			SerperAPIKey:   strings.TrimSpace(os.Getenv("SERPER_API_KEY")),
+			SerperAPIKeys:  parseCommaList(getEnvFallback("SERPER_API_KEYS", "SERPER_API_KEY")),
 		}
 	})
 

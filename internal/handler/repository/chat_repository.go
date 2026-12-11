@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -37,14 +38,20 @@ func NewChatRepo(db *pgxpool.Pool, logger *zap.Logger) ChatRepository {
 }
 
 func (r *chatRepo) SaveMessage(ctx context.Context, msg *model.ChatMessage) error {
+	refImagesJSON := "[]"
+	if len(msg.ReferenceImages) > 0 {
+		if b, err := json.Marshal(msg.ReferenceImages); err == nil {
+			refImagesJSON = string(b)
+		}
+	}
 	query := `
-		INSERT INTO chat_messages (user_id, scope_type, scope_id, role, content, image_url, audio_url, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+		INSERT INTO chat_messages (user_id, scope_type, scope_id, role, content, image_url, audio_url, reference_images, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, NOW())
 		RETURNING id, created_at
 	`
 	return r.db.QueryRow(ctx, query,
 		msg.UserID, msg.ScopeType, msg.ScopeID, msg.Role,
-		msg.Content, msg.ImageURL, msg.AudioURL,
+		msg.Content, msg.ImageURL, msg.AudioURL, refImagesJSON,
 	).Scan(&msg.ID, &msg.CreatedAt)
 }
 
@@ -53,7 +60,7 @@ func (r *chatRepo) ListMessages(ctx context.Context, userID, scopeType, scopeID 
 		limit = 50
 	}
 	query := `
-		SELECT id, user_id, scope_type, scope_id, role, content, COALESCE(image_url, ''), COALESCE(audio_url, ''), created_at
+		SELECT id, user_id, scope_type, scope_id, role, content, COALESCE(image_url, ''), COALESCE(audio_url, ''), COALESCE(reference_images, '[]'::jsonb), created_at
 		FROM chat_messages
 		WHERE user_id = $1 AND scope_type = $2 AND scope_id = $3
 		ORDER BY created_at ASC
@@ -68,12 +75,16 @@ func (r *chatRepo) ListMessages(ctx context.Context, userID, scopeType, scopeID 
 	messages := []*model.ChatMessage{}
 	for rows.Next() {
 		m := &model.ChatMessage{}
+		var refImagesRaw []byte
 		if err := rows.Scan(
 			&m.ID, &m.UserID, &m.ScopeType, &m.ScopeID,
 			&m.Role, &m.Content, &m.ImageURL, &m.AudioURL,
-			&m.CreatedAt,
+			&refImagesRaw, &m.CreatedAt,
 		); err != nil {
 			return nil, err
+		}
+		if len(refImagesRaw) > 2 {
+			_ = json.Unmarshal(refImagesRaw, &m.ReferenceImages)
 		}
 		messages = append(messages, m)
 	}
@@ -285,7 +296,7 @@ func (r *chatRepo) ListSessionMessages(ctx context.Context, userID, sessionID st
 		limit = 100
 	}
 	query := `
-		SELECT id, user_id, scope_type, scope_id, role, content, COALESCE(image_url, ''), COALESCE(audio_url, ''), created_at
+		SELECT id, user_id, scope_type, scope_id, role, content, COALESCE(image_url, ''), COALESCE(audio_url, ''), COALESCE(reference_images, '[]'::jsonb), created_at
 		FROM chat_messages
 		WHERE user_id = $1 AND scope_id = $2
 		ORDER BY created_at DESC
@@ -300,12 +311,16 @@ func (r *chatRepo) ListSessionMessages(ctx context.Context, userID, sessionID st
 	messages := []*model.ChatMessage{}
 	for rows.Next() {
 		m := &model.ChatMessage{}
+		var refImagesRaw []byte
 		if err := rows.Scan(
 			&m.ID, &m.UserID, &m.ScopeType, &m.ScopeID,
 			&m.Role, &m.Content, &m.ImageURL, &m.AudioURL,
-			&m.CreatedAt,
+			&refImagesRaw, &m.CreatedAt,
 		); err != nil {
 			return nil, err
+		}
+		if len(refImagesRaw) > 2 {
+			_ = json.Unmarshal(refImagesRaw, &m.ReferenceImages)
 		}
 		messages = append(messages, m)
 	}

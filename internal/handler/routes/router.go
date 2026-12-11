@@ -77,11 +77,14 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	mindMapRepo := repository.NewMindMapRepo(db, logger)
 	flashcardRepo := repository.NewFlashcardRepo(db, logger)
 	doubtCacheRepo := repository.NewDoubtCacheRepo(db, logger)
+	imageCacheRepo := repository.NewImageCacheRepo(db, logger)
 
 	// 4. Domain & AI Services
 	aiOrchestrator := ai.NewOrchestrator(cfg.GeminiAPIKeys, cfg.OpenAIAPIKeys, cfg.ClaudeAPIKeys)
 	authService := services.NewAuthService(userRepo)
-	aiTutorService := services.NewAITutorService(aiOrchestrator, chatRepo, cognitiveRepo).WithDoubtCache(doubtCacheRepo)
+	aiTutorService := services.NewAITutorService(aiOrchestrator, chatRepo, cognitiveRepo).
+		WithDoubtCache(doubtCacheRepo).
+		WithImageCache(imageCacheRepo)
 	notesAnalyzerService := services.NewNotesAnalyzerService(aiOrchestrator, noteRepo)
 	diagramService := services.NewDiagramService(aiOrchestrator, mindMapRepo, quizRepo, flashcardRepo)
 	flashcardService := services.NewFlashcardService(flashcardRepo, aiOrchestrator, logger)

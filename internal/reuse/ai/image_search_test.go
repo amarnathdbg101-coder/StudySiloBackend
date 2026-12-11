@@ -1,6 +1,11 @@
 package ai
 
-import "testing"
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestShouldFetchReferenceImages(t *testing.T) {
 	cases := []struct {
@@ -28,14 +33,57 @@ func TestShouldFetchReferenceImages(t *testing.T) {
 }
 
 func TestBuildImageSearchQuery(t *testing.T) {
-	if got := BuildImageSearchQuery("DBMS", "DBMS kya hota hai"); got != "DBMS" {
-		t.Errorf("got %q, want %q", got, "DBMS")
+	if got := BuildImageSearchQuery("DBMS", "DBMS kya hota hai"); got != "DBMS diagram" {
+		t.Errorf("got %q, want %q", got, "DBMS diagram")
 	}
 	if got := BuildImageSearchQuery("General Concept", "iska example do"); got != "" {
 		t.Errorf("got %q, want empty string", got)
 	}
-	if got := BuildImageSearchQuery("Human Heart", "Explain human heart anatomy"); got != "Human Heart" {
-		t.Errorf("got %q, want %q", got, "Human Heart")
+	if got := BuildImageSearchQuery("Mahatma Gandhi", "Who was Mahatma Gandhi?"); got != "Mahatma Gandhi" {
+		t.Errorf("got %q, want %q", got, "Mahatma Gandhi")
+	}
+	if got := BuildImageSearchQuery("Human Heart", "Explain human heart anatomy"); got != "Human Heart diagram" {
+		t.Errorf("got %q, want %q", got, "Human Heart diagram")
+	}
+}
+
+func TestSearchReferenceImagesRequiresSerperKey(t *testing.T) {
+	got := SearchReferenceImages(context.Background(), "DBMS diagram", nil, 5)
+	if len(got) != 0 {
+		t.Errorf("expected nil/empty when serperKeys is empty, got %d results", len(got))
+	}
+}
+
+func TestSearchReferenceImagesRotatesOnExhaustedKey(t *testing.T) {
+	var seenKeys []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-API-KEY")
+		seenKeys = append(seenKeys, key)
+		if key == "exhausted-key-1" {
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"message":"credits exhausted"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"images":[{"title":"DBMS Architecture","imageUrl":"https://www.geeksforgeeks.org/dbms.png","thumbnailUrl":"https://www.geeksforgeeks.org/dbms_t.png","source":"geeksforgeeks.org","link":"https://www.geeksforgeeks.org/dbms"}]}`))
+	}))
+	defer srv.Close()
+
+	origEndpoint := serperEndpoint
+	serperEndpoint = srv.URL
+	defer func() { serperEndpoint = origEndpoint }()
+
+	// Clear L1 cache for clean test
+	imageCacheMu.Lock()
+	delete(imageCache, "dbms architecture rotation test")
+	imageCacheMu.Unlock()
+
+	imgs := SearchReferenceImages(context.Background(), "DBMS architecture rotation test", []string{"exhausted-key-1", "healthy-key-2"}, 5)
+	if len(imgs) != 1 || imgs[0].Title != "DBMS Architecture" {
+		t.Fatalf("expected failover to healthy-key-2, got %+v", imgs)
+	}
+	if len(seenKeys) != 2 || seenKeys[0] != "exhausted-key-1" || seenKeys[1] != "healthy-key-2" {
+		t.Fatalf("expected rotation [exhausted-key-1 healthy-key-2], got %v", seenKeys)
 	}
 }
 
@@ -46,16 +94,43 @@ func TestIsUsableImageURL(t *testing.T) {
 	if isUsableImageURL("https://example.com/diagram.svg") {
 		t.Error("expected raw .svg URL to be rejected")
 	}
-	if !isUsableImageURL("https://thumb.wikimedia.org/wikipedia/commons/thumb/4/4c/Relational_key_SVG.svg/640px-Relational_key_SVG.svg.png") {
-		t.Error("expected Wikimedia .svg.png thumbnail URL to be accepted")
-	}
 	if isUsableImageURL("https://www.shutterstock.com/image/dbms.jpg") {
 		t.Error("expected watermarked stock domain to be rejected")
 	}
-	if !isWikipediaUIIcon("File:Ambox_contradict.svg") {
-		t.Error("expected Wikipedia UI icon to be filtered")
+	if !isUsableImageURL("https://cdn.example.com/images/dbms-architecture.png") {
+		t.Error("expected clean https PNG URL to be accepted")
 	}
-	if isWikipediaUIIcon("File:Database_models.jpg") {
-		t.Error("expected Database_models.jpg not to be filtered as UI icon")
+}
+
+func TestNormalizeImageQuery(t *testing.T) {
+	c1, h1, _ := NormalizeImageQuery("DBMS kya hota hai?")
+	c2, h2, _ := NormalizeImageQuery("What is DBMS explain in detail")
+	if c1 != "dbms" || c2 != "dbms" || h1 != h2 {
+		t.Errorf("expected identical canonical & hash for equivalent DBMS queries, got (%q,%q) vs (%q,%q)", c1, h1, c2, h2)
+	}
+
+	c3, h3, kw3 := NormalizeImageQuery("DBMS Normalization 1NF 2NF")
+	if h3 == h1 || len(kw3) != 4 {
+		t.Errorf("expected distinct hash for sub-topic DBMS normalization, got canonical=%q kw=%v", c3, kw3)
+	}
+}
+
+func TestJaccardSimilarity(t *testing.T) {
+	if sim := JaccardSimilarity([]string{"dbms", "architecture"}, []string{"architecture", "dbms"}); sim != 1.0 {
+		t.Errorf("expected 1.0, got %v", sim)
+	}
+	if sim := JaccardSimilarity([]string{"dbms"}, []string{"1nf", "2nf", "dbms", "normalization"}); sim >= 0.75 {
+		t.Errorf("expected < 0.75 for distinct sub-topic, got %v", sim)
+	}
+}
+
+func TestScoreAndFilterSerperImages(t *testing.T) {
+	imgs := []ReferenceImage{
+		{Title: "Random wallpaper", ImageURL: "https://random.com/wall.jpg", Source: "random.com"},
+		{Title: "DBMS Architecture Diagram", ImageURL: "https://www.geeksforgeeks.org/dbms.png", Source: "geeksforgeeks.org"},
+	}
+	filtered := scoreAndFilterSerperImages(imgs, []string{"dbms", "architecture"}, 5)
+	if len(filtered) != 1 || filtered[0].Source != "geeksforgeeks.org" {
+		t.Errorf("expected only relevant geeksforgeeks image, got %+v", filtered)
 	}
 }

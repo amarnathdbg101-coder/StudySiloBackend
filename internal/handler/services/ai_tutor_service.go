@@ -28,6 +28,7 @@ type AITutorService interface {
 	DeleteSession(ctx context.Context, userID, sessionID string) error
 	DeleteChatTurn(ctx context.Context, userID, sessionID, messageID string) error
 	WithDoubtCache(repo repository.DoubtCacheRepository) AITutorService
+	WithImageCache(repo repository.ImageCacheRepository) AITutorService
 }
 
 type aiTutorService struct {
@@ -35,6 +36,7 @@ type aiTutorService struct {
 	chatRepo       repository.ChatRepository
 	cognitiveRepo  repository.CognitiveRepository
 	doubtCacheRepo repository.DoubtCacheRepository
+	imageCacheRepo repository.ImageCacheRepository
 }
 
 type aiTutorGenerator interface {
@@ -64,6 +66,11 @@ func NewAITutorService(
 
 func (s *aiTutorService) WithDoubtCache(repo repository.DoubtCacheRepository) AITutorService {
 	s.doubtCacheRepo = repo
+	return s
+}
+
+func (s *aiTutorService) WithImageCache(repo repository.ImageCacheRepository) AITutorService {
+	s.imageCacheRepo = repo
 	return s
 }
 
@@ -157,12 +164,8 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	if cacheKey != "" && s.doubtCacheRepo != nil {
 		cached, cErr := s.doubtCacheRepo.Get(ctx, cacheKey, req.Question, req.Mode, aiLanguage)
 		if cErr == nil && cached != nil && cached.SolutionMarkdown != "" {
-			if len(cached.ReferenceImages) == 0 && req.ImageBase64 == "" && ai.ShouldFetchReferenceImages(req.Question) {
-				imgQuery := ai.BuildImageSearchQuery(ExtractCanonicalConcept(req.Question), req.Question)
-				if imgQuery != "" {
-					serperKey := utils.MustLoad().SerperAPIKey
-					cached.ReferenceImages = toReferenceImageDtos(ai.SearchReferenceImages(ctx, imgQuery, serperKey, 5))
-				}
+			if len(cached.ReferenceImages) == 0 && req.ImageBase64 == "" {
+				cached.ReferenceImages = s.resolveReferenceImages(ctx, req.Question)
 			}
 			if onChunk != nil {
 				onChunk(cached.SolutionMarkdown)
@@ -209,11 +212,12 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 				})
 
 				assistantMessage := &model.ChatMessage{
-					UserID:    userID,
-					ScopeType: scopeType,
-					ScopeID:   effectiveScopeID,
-					Role:      "assistant",
-					Content:   cached.SolutionMarkdown,
+					UserID:          userID,
+					ScopeType:       scopeType,
+					ScopeID:         effectiveScopeID,
+					Role:            "assistant",
+					Content:         cached.SolutionMarkdown,
+					ReferenceImages: toModelReferenceImages(cached.ReferenceImages),
 				}
 				if err := s.chatRepo.SaveMessage(ctx, assistantMessage); err == nil {
 					cached.AssistantMessageID = assistantMessage.ID
@@ -259,19 +263,14 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	var refImages []dto.ReferenceImageDto
 	var imgSearchWg sync.WaitGroup
 
-	// ⚡ Go Concurrency: Fetch hybrid web reference images in parallel with AI text generation
+	// ⚡ Go Concurrency: Resolve reference images (DB permanent cache -> L1 -> Serper) in parallel with AI text generation
 	// Zero latency penalty on text streaming; skips casual greetings and vision-upload turns.
 	if req.ImageBase64 == "" && ai.ShouldFetchReferenceImages(req.Question) {
-		imgQuery := ai.BuildImageSearchQuery(ExtractCanonicalConcept(req.Question), req.Question)
-		if imgQuery != "" {
-			serperKey := utils.MustLoad().SerperAPIKey
-			imgSearchWg.Add(1)
-			go func(q, key string) {
-				defer imgSearchWg.Done()
-				found := ai.SearchReferenceImages(ctx, q, key, 5)
-				refImages = toReferenceImageDtos(found)
-			}(imgQuery, serperKey)
-		}
+		imgSearchWg.Add(1)
+		go func(q string) {
+			defer imgSearchWg.Done()
+			refImages = s.resolveReferenceImages(ctx, q)
+		}(req.Question)
 	}
 
 	if req.ImageBase64 != "" {
@@ -407,11 +406,12 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 			})
 		}
 		assistantMessage := &model.ChatMessage{
-			UserID:    userID,
-			ScopeType: scopeType,
-			ScopeID:   effectiveScopeID,
-			Role:      "assistant",
-			Content:   answerText,
+			UserID:          userID,
+			ScopeType:       scopeType,
+			ScopeID:         effectiveScopeID,
+			Role:            "assistant",
+			Content:         answerText,
+			ReferenceImages: toModelReferenceImages(refImages),
 		}
 		if err := s.chatRepo.SaveMessage(ctx, assistantMessage); err == nil {
 			resp.AssistantMessageID = assistantMessage.ID
@@ -431,6 +431,66 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	return resp, nil
 }
 
+func (s *aiTutorService) resolveReferenceImages(ctx context.Context, rawQuestion string) []dto.ReferenceImageDto {
+	if !ai.ShouldFetchReferenceImages(rawQuestion) {
+		return nil
+	}
+	concept := ExtractCanonicalConcept(rawQuestion)
+	imgQuery := ai.BuildImageSearchQuery(concept, rawQuestion)
+	if imgQuery == "" {
+		return nil
+	}
+
+	canonical, queryHash, keywords := ai.NormalizeImageQuery(imgQuery)
+
+	// 1. Check Permanent PostgreSQL Image Cache FIRST (0 Serper tokens)
+	if s.imageCacheRepo != nil && queryHash != "" {
+		if dbImgs, err := s.imageCacheRepo.Get(ctx, queryHash, keywords); err == nil && len(dbImgs) > 0 {
+			return modelToDtoReferenceImages(dbImgs)
+		}
+	}
+
+	// 2. Fallback to L1 RAM + Singleflight + Serper.dev Google Images (with multi-key rotation)
+	serperKeys := utils.MustLoad().SerperAPIKeys
+	if len(serperKeys) == 0 {
+		return nil
+	}
+	found := ai.SearchReferenceImages(ctx, imgQuery, serperKeys, 5)
+	if len(found) == 0 {
+		return nil
+	}
+	dtos := toReferenceImageDtos(found)
+
+	// 3. Permanently persist in PostgreSQL ai_image_cache asynchronously for future queries
+	if s.imageCacheRepo != nil && queryHash != "" {
+		modelImgs := toModelReferenceImages(dtos)
+		go func(hash, canon string, kws []string, imgs []model.ReferenceImage) {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = s.imageCacheRepo.Set(bgCtx, hash, canon, kws, imgs)
+		}(queryHash, canonical, keywords, modelImgs)
+	}
+
+	return dtos
+}
+
+func modelToDtoReferenceImages(images []model.ReferenceImage) []dto.ReferenceImageDto {
+	if len(images) == 0 {
+		return nil
+	}
+	out := make([]dto.ReferenceImageDto, 0, len(images))
+	for _, img := range images {
+		out = append(out, dto.ReferenceImageDto{
+			Title:        img.Title,
+			ImageURL:     img.ImageURL,
+			ThumbnailURL: img.ThumbnailURL,
+			Source:       img.Source,
+			Link:         img.Link,
+		})
+	}
+	return out
+}
+
 func toReferenceImageDtos(images []ai.ReferenceImage) []dto.ReferenceImageDto {
 	if len(images) == 0 {
 		return nil
@@ -438,6 +498,23 @@ func toReferenceImageDtos(images []ai.ReferenceImage) []dto.ReferenceImageDto {
 	out := make([]dto.ReferenceImageDto, 0, len(images))
 	for _, img := range images {
 		out = append(out, dto.ReferenceImageDto{
+			Title:        img.Title,
+			ImageURL:     img.ImageURL,
+			ThumbnailURL: img.ThumbnailURL,
+			Source:       img.Source,
+			Link:         img.Link,
+		})
+	}
+	return out
+}
+
+func toModelReferenceImages(images []dto.ReferenceImageDto) []model.ReferenceImage {
+	if len(images) == 0 {
+		return nil
+	}
+	out := make([]model.ReferenceImage, 0, len(images))
+	for _, img := range images {
+		out = append(out, model.ReferenceImage{
 			Title:        img.Title,
 			ImageURL:     img.ImageURL,
 			ThumbnailURL: img.ThumbnailURL,

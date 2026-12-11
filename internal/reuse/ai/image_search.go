@@ -3,14 +3,19 @@ package ai
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+
+	"golang.org/x/sync/singleflight"
 )
 
 // ReferenceImage represents a single web image result displayed in the chat image row.
@@ -40,6 +45,14 @@ var (
 
 	imageCacheMu sync.RWMutex
 	imageCache   = make(map[string]imageCacheEntry)
+
+	serperRotatorMu  sync.Mutex
+	serperRotatorKey string
+	serperRotator    *KeyRotator
+
+	serperEndpoint = "https://google.serper.dev/images"
+
+	imageSearchSF singleflight.Group
 )
 
 // blockedImageDomains filters out watermarked stock sites and low-value icon hosts.
@@ -55,46 +68,102 @@ var blockedImageDomains = []string{
 	"stock.adobe.com",
 }
 
-// wikipediaIconSubstrings filters out Wikipedia/Wikimedia UI icons, maintenance badges, and logos.
-var wikipediaIconSubstrings = []string{
-	"ambox",
-	"commons-logo",
-	"wikibooks",
-	"wikiquote",
-	"wikisource",
-	"wikiversity",
-	"wiktionary",
-	"wikimedia",
-	"wikipedia",
-	"oojs",
-	"question_book",
-	"question book",
-	"semi-protection",
-	"symbol_category",
-	"symbol category",
-	"symbol_question",
-	"symbol question",
-	"people_icon",
-	"people icon",
-	"global_thinking",
-	"global thinking",
-	"edit-ltr",
-	"padlock",
-	"disambig",
-	"crystal_clear",
-	"folder_hexagonal",
-	"portal-",
-	"speakerlink",
-	"loudspeaker",
-	"flag_of",
-	"nuvola_",
-	"gnome-",
-	"gtk-",
-	"red_pog",
-	"blue_pog",
-	"increase2",
-	"decrease2",
-	"steady2",
+// trustedEduDomains boosts educational & authoritative sources in Serper scoring.
+var trustedEduDomains = []string{
+	"geeksforgeeks.org",
+	"javatpoint.com",
+	"tutorialspoint.com",
+	"wikimedia.org",
+	"wikipedia.org",
+	"britannica.com",
+	"khanacademy.org",
+	"ncert.nic.in",
+	"byjus.com",
+	"toppr.com",
+	"vedantu.com",
+	"sciencedirect.com",
+	"w3schools.com",
+	"developer.mozilla.org",
+	"programiz.com",
+	"techtarget.com",
+	"ibm.com",
+	"stanford.edu",
+	"mit.edu",
+}
+
+var imageStopWords = map[string]bool{
+	"a": true, "an": true, "the": true, "is": true, "are": true, "was": true, "were": true,
+	"what": true, "which": true, "who": true, "whom": true, "how": true, "why": true, "when": true, "where": true,
+	"explain": true, "define": true, "describe": true, "tell": true, "give": true, "show": true, "write": true,
+	"about": true, "for": true, "with": true, "from": true, "into": true, "of": true, "in": true, "on": true, "to": true,
+	"and": true, "or": true, "me": true, "please": true, "can": true, "could": true, "you": true, "your": true,
+	"detail": true, "details": true, "simple": true, "words": true, "notes": true, "note": true, "short": true,
+	"overview": true, "summary": true, "does": true, "do": true, "work": true, "works": true,
+	"kya": true, "hai": true, "hain": true, "hota": true, "hoti": true, "hote": true,
+	"kaise": true, "kaun": true, "kab": true, "kahan": true, "samjhao": true, "samjha": true,
+	"batao": true, "bataiye": true, "karo": true, "kare": true, "bare": true, "baare": true,
+	"ke": true, "ka": true, "ki": true, "ko": true, "se": true, "mein": true, "par": true,
+	"hindi": true, "hinglish": true, "english": true,
+	"diagram": true, "diagrams": true, "image": true, "images": true, "photo": true, "picture": true,
+}
+
+// NormalizeImageQuery strips conversational/filler words and produces:
+// - canonical: sorted space-joined core keywords (e.g. "1nf 2nf dbms normalization")
+// - queryHash: SHA-256 hex digest of canonical (used as PK in ai_image_cache)
+// - keywords: deduplicated sorted slice of core keywords (for GIN array overlap + Jaccard check)
+func NormalizeImageQuery(raw string) (canonical string, queryHash string, keywords []string) {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsSpace(r) {
+			return unicode.ToLower(r)
+		}
+		return ' '
+	}, raw)
+
+	seen := make(map[string]bool)
+	for _, tok := range strings.Fields(cleaned) {
+		if len(tok) < 2 || imageStopWords[tok] || seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		keywords = append(keywords, tok)
+	}
+
+	if len(keywords) == 0 {
+		return "", "", nil
+	}
+
+	sort.Strings(keywords)
+	canonical = strings.Join(keywords, " ")
+	sum := sha256.Sum256([]byte(canonical))
+	queryHash = hex.EncodeToString(sum[:])
+	return canonical, queryHash, keywords
+}
+
+// JaccardSimilarity computes |A ∩ B| / |A ∪ B| between two keyword slices.
+// Used to guard against false cache hits on different sub-topics (requires >= 0.75).
+func JaccardSimilarity(a, b []string) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	setA := make(map[string]bool, len(a))
+	for _, w := range a {
+		setA[w] = true
+	}
+	intersection := 0
+	unionSet := make(map[string]bool, len(a)+len(b))
+	for _, w := range a {
+		unionSet[w] = true
+	}
+	for _, w := range b {
+		unionSet[w] = true
+		if setA[w] {
+			intersection++
+		}
+	}
+	if len(unionSet) == 0 {
+		return 0
+	}
+	return float64(intersection) / float64(len(unionSet))
 }
 
 // ShouldFetchReferenceImages decides with zero-LLM-latency whether a chat question
@@ -163,7 +232,7 @@ func ShouldFetchReferenceImages(question string) bool {
 }
 
 // technicalDiagramTerms are short acronyms/concepts that benefit from appending "diagram"
-// when searching web image engines (like Serper/Google Images).
+// when searching Google Images via Serper.dev.
 var technicalDiagramTerms = map[string]bool{
 	"dbms": true, "rdbms": true, "osi": true, "tcp": true, "udp": true,
 	"http": true, "https": true, "dns": true, "sql": true, "api": true,
@@ -172,8 +241,8 @@ var technicalDiagramTerms = map[string]bool{
 	"er": true, "mvc": true, "rest": true, "os": true, "ip": true,
 }
 
-// BuildImageSearchQuery constructs a clean canonical concept query.
-// Returns "" if no concrete educational concept could be extracted.
+// BuildImageSearchQuery constructs a clean educational image search query
+// from the canonical concept and raw question. Returns "" if no concrete concept exists.
 func BuildImageSearchQuery(canonicalConcept, rawQuestion string) string {
 	concept := strings.TrimSpace(canonicalConcept)
 	if concept == "" || strings.EqualFold(concept, "General Concept") {
@@ -182,10 +251,7 @@ func BuildImageSearchQuery(canonicalConcept, rawQuestion string) string {
 	if len(concept) > 80 {
 		concept = strings.TrimSpace(concept[:80])
 	}
-	return concept
-}
 
-func buildSerperImageQuery(concept, rawQuestion string) string {
 	lower := strings.ToLower(concept)
 	if strings.Contains(lower, "diagram") ||
 		strings.Contains(lower, "photo") ||
@@ -193,6 +259,7 @@ func buildSerperImageQuery(concept, rawQuestion string) string {
 		strings.Contains(lower, "architecture") {
 		return concept
 	}
+
 	words := strings.Fields(lower)
 	rawLower := strings.ToLower(rawQuestion)
 	hasTechAcronym := len(words) <= 2 && func() bool {
@@ -214,20 +281,43 @@ func buildSerperImageQuery(concept, rawQuestion string) string {
 	return concept
 }
 
-// SearchReferenceImages fetches relevant educational images using a hybrid pipeline:
-// 1) In-memory 24h TTL cache (0ms latency, saves quota)
-// 2) Serper.dev Google Images API (when serperKey is configured)
-// 3) Free Wikipedia exact-article images fallback (when serperKey is empty or fails)
-func SearchReferenceImages(ctx context.Context, concept, serperKey string, maxResults int) []ReferenceImage {
-	cleanConcept := strings.TrimSpace(concept)
-	if cleanConcept == "" || strings.EqualFold(cleanConcept, "General Concept") {
+func getSerperRotator(keys []string) *KeyRotator {
+	clean := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if trimmed := strings.TrimSpace(k); trimmed != "" {
+			clean = append(clean, trimmed)
+		}
+	}
+	joined := strings.Join(clean, ",")
+
+	serperRotatorMu.Lock()
+	defer serperRotatorMu.Unlock()
+
+	if serperRotator == nil || serperRotatorKey != joined {
+		serperRotator = NewKeyRotator(clean)
+		serperRotatorKey = joined
+	}
+	return serperRotator
+}
+
+// SearchReferenceImages fetches accurate Google Image results via Serper.dev
+// with L1 in-memory 24h TTL cache, singleflight deduplication, relevance scoring,
+// and automatic multi-key rotation/failover when a key's quota is exhausted.
+func SearchReferenceImages(ctx context.Context, query string, serperKeys []string, maxResults int) []ReferenceImage {
+	cleanQuery := strings.TrimSpace(query)
+	if cleanQuery == "" || strings.EqualFold(cleanQuery, "General Concept") {
+		return nil
+	}
+	rotator := getSerperRotator(serperKeys)
+	if !rotator.HasKeys() {
 		return nil
 	}
 	if maxResults <= 0 {
 		maxResults = 5
 	}
 
-	cacheKey := strings.ToLower(cleanConcept)
+	_, _, keywords := NormalizeImageQuery(cleanQuery)
+	cacheKey := strings.ToLower(cleanQuery)
 	if cached, ok := getCachedImages(cacheKey); ok {
 		if len(cached) > maxResults {
 			return cached[:maxResults]
@@ -235,25 +325,104 @@ func SearchReferenceImages(ctx context.Context, concept, serperKey string, maxRe
 		return cached
 	}
 
-	searchCtx, cancel := context.WithTimeout(ctx, imageHTTPTimeout)
-	defer cancel()
+	// Singleflight prevents duplicate Serper API token usage when concurrent requests ask the same query
+	res, _, _ := imageSearchSF.Do(cacheKey, func() (any, error) {
+		if cached, ok := getCachedImages(cacheKey); ok {
+			return cached, nil
+		}
 
-	var results []ReferenceImage
-	if strings.TrimSpace(serperKey) != "" {
-		serperQuery := buildSerperImageQuery(cleanConcept, cleanConcept)
-		results = searchSerperImages(searchCtx, serperQuery, strings.TrimSpace(serperKey), maxResults)
+		attempts := rotator.KeyCount()
+		for i := 0; i < attempts; i++ {
+			key, err := rotator.GetNextKey()
+			if key == "" {
+				break
+			}
+			// If all keys are in cooldown, still allow one best-effort try on earliest recovering key
+			_ = err
+
+			searchCtx, cancel := context.WithTimeout(ctx, imageHTTPTimeout)
+			raw, statusCode := searchSerperImages(searchCtx, cleanQuery, key, maxResults*2)
+			cancel()
+
+			if statusCode == http.StatusOK {
+				rotator.MarkSuccess(key)
+				scored := scoreAndFilterSerperImages(raw, keywords, maxResults)
+				if len(scored) > 0 {
+					setCachedImages(cacheKey, scored)
+				}
+				return scored, nil
+			}
+
+			// Quota exhausted / expired / invalid key -> 24h cooldown; temporary 429 -> 60s cooldown
+			if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden || statusCode == http.StatusBadRequest {
+				rotator.MarkRateLimited(key, 24*time.Hour)
+			} else if statusCode == http.StatusTooManyRequests {
+				rotator.MarkRateLimited(key, 60*time.Second)
+			} else {
+				rotator.MarkRateLimited(key, 30*time.Second)
+			}
+		}
+		return []ReferenceImage(nil), nil
+	})
+
+	if imgs, ok := res.([]ReferenceImage); ok {
+		if len(imgs) > maxResults {
+			return imgs[:maxResults]
+		}
+		return imgs
+	}
+	return nil
+}
+
+func scoreAndFilterSerperImages(images []ReferenceImage, keywords []string, maxResults int) []ReferenceImage {
+	if len(images) == 0 {
+		return nil
 	}
 
-	// Automatic free fallback: fetch images directly from the exact matching Wikipedia article
-	if len(results) == 0 {
-		results = searchWikipediaArticleImages(searchCtx, cleanConcept, maxResults)
+	type scoredImg struct {
+		img   ReferenceImage
+		score int
+	}
+	scored := make([]scoredImg, 0, len(images))
+	hasPositive := false
+
+	for _, img := range images {
+		score := 0
+		haystack := strings.ToLower(img.Title + " " + img.ImageURL + " " + img.Link)
+		for _, kw := range keywords {
+			if strings.Contains(haystack, kw) {
+				score += 2
+			}
+		}
+		srcLower := strings.ToLower(img.Source + " " + img.Link)
+		for _, edu := range trustedEduDomains {
+			if strings.Contains(srcLower, edu) {
+				score += 2
+				break
+			}
+		}
+		if score > 0 {
+			hasPositive = true
+		}
+		scored = append(scored, scoredImg{img: img, score: score})
 	}
 
-	if len(results) > 0 {
-		setCachedImages(cacheKey, results)
-	}
+	sort.SliceStable(scored, func(i, j int) bool {
+		return scored[i].score > scored[j].score
+	})
 
-	return results
+	out := make([]ReferenceImage, 0, maxResults)
+	for _, s := range scored {
+		// If at least one image matched topic keywords/trusted domains, drop zero-score noise
+		if hasPositive && s.score == 0 {
+			continue
+		}
+		out = append(out, s.img)
+		if len(out) >= maxResults {
+			break
+		}
+	}
+	return out
 }
 
 func getCachedImages(key string) ([]ReferenceImage, bool) {
@@ -295,36 +464,36 @@ func setCachedImages(key string, images []ReferenceImage) {
 	}
 }
 
-func searchSerperImages(ctx context.Context, query, apiKey string, maxResults int) []ReferenceImage {
+func searchSerperImages(ctx context.Context, query, apiKey string, maxResults int) ([]ReferenceImage, int) {
 	reqBody, err := json.Marshal(map[string]any{
 		"q":    query,
-		"num":  maxResults * 2,
+		"num":  maxResults,
 		"safe": "active",
 	})
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://google.serper.dev/images", bytes.NewReader(reqBody))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, serperEndpoint, bytes.NewReader(reqBody))
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	req.Header.Set("X-API-KEY", apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := imageSearchHTTPClient.Do(req)
 	if err != nil {
-		return nil
+		return nil, 0
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return nil, resp.StatusCode
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
 	if err != nil {
-		return nil
+		return nil, resp.StatusCode
 	}
 
 	var parsed struct {
@@ -339,7 +508,7 @@ func searchSerperImages(ctx context.Context, query, apiKey string, maxResults in
 		} `json:"images"`
 	}
 	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
-		return nil
+		return nil, resp.StatusCode
 	}
 
 	results := make([]ReferenceImage, 0, maxResults)
@@ -386,194 +555,7 @@ func searchSerperImages(ctx context.Context, query, apiKey string, maxResults in
 		}
 	}
 
-	return results
-}
-
-// searchWikipediaArticleImages resolves the exact Wikipedia article for the concept
-// and extracts only the high-resolution educational diagrams/photos embedded inside that article.
-func searchWikipediaArticleImages(ctx context.Context, concept string, maxResults int) []ReferenceImage {
-	// 1. Try direct title + redirect resolution first (e.g. "DBMS" -> "Database")
-	results := fetchImagesFromWikipediaTitle(ctx, concept, maxResults)
-	if len(results) > 0 {
-		return results
-	}
-
-	// 2. Resolve best matching Wikipedia article title via OpenSearch
-	resolvedTitle := resolveWikipediaTitle(ctx, concept)
-	if resolvedTitle == "" || strings.EqualFold(resolvedTitle, concept) {
-		return nil
-	}
-	return fetchImagesFromWikipediaTitle(ctx, resolvedTitle, maxResults)
-}
-
-func resolveWikipediaTitle(ctx context.Context, concept string) string {
-	endpoint := fmt.Sprintf(
-		"https://en.wikipedia.org/w/api.php?action=opensearch&search=%s&limit=3&redirects=resolve&format=json",
-		url.QueryEscape(concept),
-	)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return ""
-	}
-	req.Header.Set("User-Agent", "StudySilo/1.0 (https://studysilo.in; educational-app)")
-
-	resp, err := imageSearchHTTPClient.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
-	if err != nil {
-		return ""
-	}
-
-	// OpenSearch returns [query, [titles], [descriptions], [urls]]
-	var raw []json.RawMessage
-	if err := json.Unmarshal(bodyBytes, &raw); err != nil || len(raw) < 2 {
-		return ""
-	}
-
-	var titles []string
-	if err := json.Unmarshal(raw[1], &titles); err != nil || len(titles) == 0 {
-		return ""
-	}
-
-	for _, candidate := range titles {
-		lower := strings.ToLower(candidate)
-		if strings.Contains(lower, "disambiguation") || strings.HasPrefix(lower, "list of ") {
-			continue
-		}
-		if sharesKeyword(concept, candidate) {
-			return candidate
-		}
-	}
-	return ""
-}
-
-func fetchImagesFromWikipediaTitle(ctx context.Context, title string, maxResults int) []ReferenceImage {
-	endpoint := fmt.Sprintf(
-		"https://en.wikipedia.org/w/api.php?action=query&titles=%s&redirects=1&generator=images&gimlimit=25&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=640&format=json&origin=*",
-		url.QueryEscape(title),
-	)
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
-		return nil
-	}
-	req.Header.Set("User-Agent", "StudySilo/1.0 (https://studysilo.in; educational-app)")
-
-	resp, err := imageSearchHTTPClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	if err != nil {
-		return nil
-	}
-
-	var parsed struct {
-		Query struct {
-			Pages map[string]struct {
-				Title     string `json:"title"`
-				ImageInfo []struct {
-					URL            string `json:"url"`
-					ThumbURL       string `json:"thumburl"`
-					ThumbWidth     int    `json:"thumbwidth"`
-					ThumbHeight    int    `json:"thumbheight"`
-					DescriptionURL string `json:"descriptionurl"`
-				} `json:"imageinfo"`
-			} `json:"pages"`
-		} `json:"query"`
-	}
-	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
-		return nil
-	}
-
-	results := make([]ReferenceImage, 0, maxResults)
-	seen := make(map[string]bool)
-
-	for _, page := range parsed.Query.Pages {
-		if len(page.ImageInfo) == 0 || isWikipediaUIIcon(page.Title) {
-			continue
-		}
-		info := page.ImageInfo[0]
-		thumb := strings.TrimSpace(info.ThumbURL)
-		if !isUsableImageURL(thumb) {
-			continue
-		}
-		if info.ThumbWidth > 0 && info.ThumbWidth < 220 {
-			continue
-		}
-		if info.ThumbHeight > 0 && info.ThumbHeight < 140 {
-			continue
-		}
-		if seen[thumb] {
-			continue
-		}
-		seen[thumb] = true
-
-		cleanTitle := cleanWikimediaFileTitle(page.Title)
-		fullURL := strings.TrimSpace(info.URL)
-		if !isUsableImageURL(fullURL) {
-			fullURL = thumb
-		}
-
-		results = append(results, ReferenceImage{
-			Title:        cleanTitle,
-			ImageURL:     fullURL,
-			ThumbnailURL: thumb,
-			Source:       "wikipedia.org",
-			Link:         strings.TrimSpace(info.DescriptionURL),
-		})
-		if len(results) >= maxResults {
-			break
-		}
-	}
-
-	return results
-}
-
-func isWikipediaUIIcon(fileTitle string) bool {
-	lower := strings.ToLower(fileTitle)
-	for _, sub := range wikipediaIconSubstrings {
-		if strings.Contains(lower, sub) {
-			return true
-		}
-	}
-	return false
-}
-
-func cleanWikimediaFileTitle(fileTitle string) string {
-	clean := strings.TrimPrefix(strings.TrimSpace(fileTitle), "File:")
-	if dotIdx := strings.LastIndex(clean, "."); dotIdx > 0 {
-		clean = clean[:dotIdx]
-	}
-	clean = strings.ReplaceAll(clean, "_", " ")
-	clean = strings.TrimSuffix(clean, " SVG")
-	clean = strings.TrimSuffix(clean, " svg")
-	return strings.TrimSpace(clean)
-}
-
-func sharesKeyword(query, candidate string) bool {
-	qWords := strings.Fields(strings.ToLower(query))
-	cLower := strings.ToLower(candidate)
-	for _, w := range qWords {
-		if len(w) >= 3 && strings.Contains(cLower, w) {
-			return true
-		}
-	}
-	return false
+	return results, resp.StatusCode
 }
 
 func isUsableImageURL(raw string) bool {
@@ -584,7 +566,6 @@ func isUsableImageURL(raw string) bool {
 	if strings.HasPrefix(lower, "data:") {
 		return false
 	}
-	// Strip query string before checking file extension so Wikimedia .svg.png thumbnails are allowed
 	pathOnly := lower
 	if qIdx := strings.Index(pathOnly, "?"); qIdx != -1 {
 		pathOnly = pathOnly[:qIdx]
