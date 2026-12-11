@@ -87,7 +87,7 @@ var fastAIHTTPClient = &http.Client{
 }
 
 // streamAIHTTPClient has no fixed total Timeout because SSE streams can legitimately
-// run for 1-3 minutes; connection & header timeouts + ctx deadlines protect against hangs.
+// run for 1-3 minutes; HTTP/1.1 avoids HTTP/2 RST_STREAM/GOAWAY mid-stream drops.
 var streamAIHTTPClient = &http.Client{
 	Transport: &http.Transport{
 		MaxIdleConns:          200,
@@ -95,7 +95,7 @@ var streamAIHTTPClient = &http.Client{
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
-		ForceAttemptHTTP2:     true,
+		ForceAttemptHTTP2:     false,
 	},
 }
 
