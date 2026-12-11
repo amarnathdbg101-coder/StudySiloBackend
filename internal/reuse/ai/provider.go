@@ -35,15 +35,15 @@ type GeminiProvider struct {
 func normalizeGeminiModel(modelName string) string {
 	m := strings.ToLower(strings.TrimSpace(modelName))
 	if m == "" {
-		return "gemini-flash-lite-latest"
+		return "gemini-3.5-flash-lite"
 	}
 	switch m {
 	case "gemini-flash", "gemini-flash-latest", "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash":
-		return "gemini-flash-lite-latest"
+		return "gemini-3.8-flash"
 	case "gemini-flash-lite", "gemini-flash-lite-latest", "gemini-2.0-flash-lite", "gemini-2.5-flash-lite", "gemini-3.5-flash-lite":
-		return "gemini-flash-lite-latest"
-	case "gemini-pro", "gemini-pro-latest", "gemini-1.5-pro", "gemini-2.0-pro", "gemini-2.5-pro":
-		return "gemini-flash-lite-latest"
+		return "gemini-3.5-flash-lite"
+	case "gemini-pro", "gemini-pro-latest", "gemini-1.5-pro", "gemini-2.0-pro", "gemini-2.5-pro", "gemini-3.1-pro-preview":
+		return "gemini-3.1-pro-preview"
 	default:
 		return m
 	}
@@ -61,13 +61,15 @@ func getGeminiCandidates(primary string) []string {
 		}
 	}
 
-	// 1. Primary requested model first (defaulting to the ultra-fast gemini-flash-lite-latest)
+	// 1. Primary requested model first (defaulting to gemini-3.5-flash-lite)
 	add(clean)
 
 	// 2. High-speed, high-accuracy Google Gemini production models cascade
-	add("gemini-flash-lite-latest")
-	add("gemini-flash-latest")
-	add("gemini-pro-latest")
+	add("gemini-3.7-flash")
+	add("gemini-3.6-flash")
+	add("gemini-3.5-flash-lite")
+	add("gemini-3.8-flash")
+	add("gemini-3.1-pro-preview")
 
 	return list
 }
