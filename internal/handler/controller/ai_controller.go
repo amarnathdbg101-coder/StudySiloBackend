@@ -101,8 +101,9 @@ type aiTutorStreamEvent struct {
 	AssistantMessageID  string           `json:"assistant_message_id,omitempty"`
 	UserMessageImageURL string           `json:"user_message_image_url,omitempty"`
 	FollowUpChips       []string         `json:"follow_up_chips,omitempty"`
-	SpokenTranscript    string           `json:"spoken_transcript,omitempty"`
-	Blocks              []dto.AiBlockDto `json:"blocks,omitempty"`
+	SpokenTranscript    string                  `json:"spoken_transcript,omitempty"`
+	Blocks              []dto.AiBlockDto        `json:"blocks,omitempty"`
+	ReferenceImages     []dto.ReferenceImageDto `json:"reference_images,omitempty"`
 }
 
 func (c *AIController) SolveDoubtStream(w http.ResponseWriter, r *http.Request) {
@@ -220,6 +221,7 @@ func (c *AIController) SolveDoubtStream(w http.ResponseWriter, r *http.Request) 
 		FollowUpChips:       response.FollowUpChips,
 		SpokenTranscript:    response.SpokenTranscript,
 		Blocks:              response.Blocks,
+		ReferenceImages:     response.ReferenceImages,
 	})
 }
 

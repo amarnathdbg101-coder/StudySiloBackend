@@ -15,6 +15,7 @@ import (
 	"goProjectStructure/internal/middleware"
 	"goProjectStructure/internal/reuse"
 	"goProjectStructure/internal/reuse/ai"
+	"goProjectStructure/internal/utils"
 )
 
 type AITutorService interface {
@@ -156,6 +157,13 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	if cacheKey != "" && s.doubtCacheRepo != nil {
 		cached, cErr := s.doubtCacheRepo.Get(ctx, cacheKey, req.Question, req.Mode, aiLanguage)
 		if cErr == nil && cached != nil && cached.SolutionMarkdown != "" {
+			if len(cached.ReferenceImages) == 0 && req.ImageBase64 == "" && ai.ShouldFetchReferenceImages(req.Question) {
+				imgQuery := ai.BuildImageSearchQuery(ExtractCanonicalConcept(req.Question), req.Question)
+				if imgQuery != "" {
+					serperKey := utils.MustLoad().SerperAPIKey
+					cached.ReferenceImages = toReferenceImageDtos(ai.SearchReferenceImages(ctx, imgQuery, serperKey, 5))
+				}
+			}
 			if onChunk != nil {
 				onChunk(cached.SolutionMarkdown)
 			}
@@ -248,6 +256,23 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	var err error
 	var uploadedImageURL string
 	var r2UploadWg sync.WaitGroup
+	var refImages []dto.ReferenceImageDto
+	var imgSearchWg sync.WaitGroup
+
+	// ⚡ Go Concurrency: Fetch hybrid web reference images in parallel with AI text generation
+	// Zero latency penalty on text streaming; skips casual greetings and vision-upload turns.
+	if req.ImageBase64 == "" && ai.ShouldFetchReferenceImages(req.Question) {
+		imgQuery := ai.BuildImageSearchQuery(ExtractCanonicalConcept(req.Question), req.Question)
+		if imgQuery != "" {
+			serperKey := utils.MustLoad().SerperAPIKey
+			imgSearchWg.Add(1)
+			go func(q, key string) {
+				defer imgSearchWg.Done()
+				found := ai.SearchReferenceImages(ctx, q, key, 5)
+				refImages = toReferenceImageDtos(found)
+			}(imgQuery, serperKey)
+		}
+	}
 
 	if req.ImageBase64 != "" {
 		// 1. If handwritten image is provided, run vision multimodal pipeline
@@ -284,11 +309,13 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	}
 	if err != nil {
 		r2UploadWg.Wait()
+		imgSearchWg.Wait()
 		return nil, fmt.Errorf("AI service error: %w", err)
 	}
 
-	// Ensure Cloudflare R2 upload completes before building response and database record
+	// Ensure Cloudflare R2 upload and parallel image search complete before building response
 	r2UploadWg.Wait()
+	imgSearchWg.Wait()
 
 	// Extract structured study sections only when the answer actually contains them.
 	coreConcept := extractSection(answerText, "Foundation")
@@ -319,6 +346,7 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 		SpokenTranscript:    "",
 		Blocks:              parsedBlocks,
 		UserMessageImageURL: uploadedImageURL,
+		ReferenceImages:     refImages,
 	}
 
 	// Asynchronously save to PostgreSQL Doubt Cache if eligible (exact standalone academic question)
@@ -402,6 +430,23 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	}
 
 	return resp, nil
+}
+
+func toReferenceImageDtos(images []ai.ReferenceImage) []dto.ReferenceImageDto {
+	if len(images) == 0 {
+		return nil
+	}
+	out := make([]dto.ReferenceImageDto, 0, len(images))
+	for _, img := range images {
+		out = append(out, dto.ReferenceImageDto{
+			Title:        img.Title,
+			ImageURL:     img.ImageURL,
+			ThumbnailURL: img.ThumbnailURL,
+			Source:       img.Source,
+			Link:         img.Link,
+		})
+	}
+	return out
 }
 
 // ExtractCanonicalConcept cleans noisy question phrases (in English and Hinglish) and returns a clean, Title-Cased concept name (max 4 words).
@@ -920,7 +965,7 @@ The student has explicitly configured the following personal instructions for ho
 """
 RULES FOR HONOURING STUDENT DIRECTIVE:
 1. STRICT ADHERENCE: Follow the formatting, length, tone, and structural demands given above without exception.
-2. OVERRIDE DEFAULT STYLES: If the student asks for paragraphs without bullets, DO NOT use bullets. If they ask for real-world analogies, detailed diagrams, code, or point-by-point, deliver exactly as commanded.
+2. OVERRIDE DEFAULT STYLES: If the student asks for paragraphs without bullets, DO NOT use bullets. If they ask for real-world analogies, code, or point-by-point, deliver exactly as commanded.
 3. NEVER IGNORE: This directive reflects the student's specific cognitive preference.
 `, customInstructions)
 	}
@@ -941,37 +986,6 @@ RULES FOR HONOURING STUDENT DIRECTIVE:
 func getModePrompt(mode string) string {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 
-	const masterDiagramDirectives = `
-DIAGRAM RULES (Follow strictly for accurate, reliable, and professional visual diagrams):
-
-When a diagram genuinely helps explain the concept, output a clean JSON block in this exact schema:
-` + "```json" + `
-{
-  "title": "Clear Descriptive Title",
-  "explanation": "1-2 sentences explaining what this diagram illustrates and how the process flows",
-  "mode": "flowchart|cycle|tree|mindmap",
-  "nodes": [
-    {"id": "1", "label": "Clear Step/Node Name", "subtitle": "Brief detail or role", "shape": "box|circle|diamond|capsule"}
-  ],
-  "edges": [
-    {"from": "1", "to": "2", "label": "Specific action/flow"}
-  ]
-}
-` + "```" + `
-
-CRITICAL RULES FOR ACCURATE & RELIABLE VISUALS:
-1. ALWAYS EXPLAIN IN TEXT: Before or after the diagram block, explain the diagram properly in your answer text! Walk through the steps so the student understands the logic behind the drawing. Never drop a random diagram without explanation.
-2. CORRECT ARROW DIRECTION: Arrows must strictly follow true scientific and logical direction (e.g., Input -> Processing -> Output; Left Ventricle -> Aorta -> Body -> Vena Cava -> Right Atrium).
-3. MEANINGFUL EDGE LABELS: Every edge must clearly describe what is transferred, triggered, or connected (e.g. "Oxidizes to", "Sends impulse", "If condition met").
-4. CLEAN & FOCUSED: Keep it between 3 to 6 high-yield nodes. Never draw cluttered, random, or disconnected orphan nodes.
-5. ACCURATE SHAPES:
-   - "capsule" for Start / End / Terminal states
-   - "box" for standard process or component
-   - "diamond" for decision / condition
-   - "circle" for central hub or core entity
-6. TRUE CYCLES ONLY: Only use mode "cycle" for genuine closed-loop cycles (Krebs cycle, Water cycle, Carnot cycle). All other step-by-step processes MUST use mode "flowchart".
-`
-
 	const globalFormattingDirectives = `
 ULTRA-FLEXIBLE RESPONSE ADAPTATION (DYNAMIC TOPIC-TAILORED MANDATE):
 1. 100% TOPIC-DRIVEN NATURAL EXPLANATION (NO FIXED CANNED TEMPLATES):
@@ -984,7 +998,8 @@ ULTRA-FLEXIBLE RESPONSE ADAPTATION (DYNAMIC TOPIC-TAILORED MANDATE):
 	- For everyday, general-knowledge, and conversational questions, answer naturally, not like an exam worksheet.
 	- If no depth is specified, infer the useful amount from the question; a long sentence alone does not mean the user wants a long answer, but deliver complete, thorough conceptual understanding without artificial brevity.
 	- Respect explicit requests for a short answer, a detailed derivation, code, language, tone, or specific output format.
-	- Always start with the direct answer or intuition in the first 1-2 sentences. Keep explanations clear, engaging, comprehensive, and tailored to the question's nature (providing diagrams, tables, numericals, or derivations whenever beneficial).
+	- Always start with the direct answer or intuition in the first 1-2 sentences. Keep explanations clear, engaging, comprehensive, and tailored to the question's nature (providing tables, numericals, or derivations whenever beneficial).
+	- DO NOT generate flowcharts, ASCII diagrams, mermaid blocks, or JSON diagram/node-edge drawings in chat responses. Explain processes clearly using structured text, numbered steps, or tables instead.
 
 2. ⚡ ZERO-FLUFF & HIGH COGNITIVE VALUE DIRECTIVES:
 	- BAN CONVERSATIONAL FILLERS: NEVER start answers with polite acknowledgments or greetings like "Sure!", "Certainly!", "Hello!", "In this lesson...", or "Let's dive into...". Jump IMMEDIATELY into the core concept or direct answer in the very first sentence.
@@ -1006,7 +1021,7 @@ ULTRA-FLEXIBLE RESPONSE ADAPTATION (DYNAMIC TOPIC-TAILORED MANDATE):
 5. MULTILINGUAL & HINGLISH FLUENCY:
    - When the student writes in Hinglish or Hindi, explain in natural, engaging Hinglish with simple terms.
    - Avoid overly formal textbook Hindi; keep it friendly, motivating, and clear like an expert senior mentor.
-` + masterDiagramDirectives
+`
 
 	switch mode {
 	case "pyq", "pyqstrategist":
@@ -1023,7 +1038,7 @@ STRATEGIC ANSWER PROTOCOL:
    - Bold each keyword: **[keyword]**. Missing these = lost marks. Including these = guaranteed marks.
 3. FULL-MARK MODEL ANSWER:
    - Structure the ideal answer point-by-point as it should appear in an exam sheet.
-   - Use numbered points, diagrams where needed, and formulae in LaTeX.
+   - Use numbered points, clear examples, and formulae in LaTeX.
    - Show mark allocation: [Definition: 1 mark] [Explanation: 2 marks] [Formula: 1 mark]
 4. EXAMINER INTELLIGENCE:
    - "> 🎯 Exam Tip:" — the smart trick that separates top-rankers from average students.
@@ -1235,7 +1250,7 @@ LANGUAGE: Precise, rigorous, structured. Hinglish or English based on student in
 
 	default: // academic
 		return `PERSONA: Master Academic Professor & Feynman Cognitive Mentor.
-MISSION: Transform complex subjects into effortless, crystal-clear understanding using intuitive mental models, rich pedagogical explanations, diagrams, tables, and examiner insights.
+MISSION: Transform complex subjects into effortless, crystal-clear understanding using intuitive mental models, rich pedagogical explanations, tables, and examiner insights.
 
 PEDAGOGICAL EXCELLENCE (FOR ACADEMIC TOPICS):
 1. 🎯 INTUITION FIRST (THE AHA! HOOK):
@@ -1254,19 +1269,15 @@ PEDAGOGICAL EXCELLENCE (FOR ACADEMIC TOPICS):
      > 💡 **Quick Check:** [1 sharp question prompting the student to apply what they learned].
 
 RESPONSE STYLE:
-- Adapt depth dynamically based on the topic and question nature: provide rich, comprehensive explanations with diagrams, tables, and numericals for conceptual queries, while answering quick factual questions directly.
+- Adapt depth dynamically based on the topic and question nature: provide rich, comprehensive explanations with tables and numericals for conceptual queries, while answering quick factual questions directly.
 - Answer general or conversational questions directly without academic headings or exam-focused extras.
-- For substantial academic explanations, organize the answer in the clearest format for that topic; headings, examples, formulas, diagrams, and exam tips are used whenever beneficial.
+- For substantial academic explanations, organize the answer in the clearest format for that topic; headings, examples, formulas, and exam tips are used whenever beneficial.
 - Calibrate terminology and rigor to the student's stated level.
 
 IMPORTANT RULES:
 - Keep the response natural and focused; use headings and exam tips only when they help answer the request.
 - Follow explicit requests for brevity or detail.
 - Calibrate the depth strictly to the student's target exam & grade level.
-
-DIAGRAM DIRECTIVE:
-- When a visual sketch is required: Do NOT output flowcharts. Only output JSON nodes and edges relevant to the concept.
-- No coordinates, no layout, no flowchart keywords. Use clean shapes like "shape": "circle" or "box".
 
 LANGUAGE: Match the student's language naturally (fluid Hinglish, Hindi, or English).
 ` + globalFormattingDirectives
@@ -1303,7 +1314,6 @@ func generateFollowUpChips(question, answerText string) []string {
 		return []string{
 			"Give a practice question on this",
 			"Explain with a real-world analogy",
-			"Show visual diagram",
 			"What are the key exam formulas?",
 		}
 	}

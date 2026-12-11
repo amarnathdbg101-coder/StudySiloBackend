@@ -50,9 +50,18 @@ type DoubtResponse struct {
 	SessionID          string   `json:"session_id,omitempty"`
 	SessionTitle       string   `json:"session_title,omitempty"`
 	AssistantMessageID  string       `json:"assistant_message_id,omitempty"`
-	UserMessageImageURL string       `json:"user_message_image_url,omitempty"`
-	SpokenTranscript    string       `json:"spoken_transcript,omitempty"`
-	Blocks              []AiBlockDto `json:"blocks,omitempty"`
+	UserMessageImageURL string              `json:"user_message_image_url,omitempty"`
+	SpokenTranscript    string              `json:"spoken_transcript,omitempty"`
+	Blocks              []AiBlockDto        `json:"blocks,omitempty"`
+	ReferenceImages     []ReferenceImageDto `json:"reference_images,omitempty"`
+}
+
+type ReferenceImageDto struct {
+	Title        string `json:"title"`
+	ImageURL     string `json:"image_url"`
+	ThumbnailURL string `json:"thumbnail_url,omitempty"`
+	Source       string `json:"source,omitempty"`
+	Link         string `json:"link,omitempty"`
 }
 
 type AiBlockDto struct {
