@@ -19,8 +19,6 @@ type DoubtRequest struct {
 	EditLastQuestion     bool               `json:"edit_last_question,omitempty"`
 	ImageBase64          string             `json:"image_base64"`
 	ImageMimeType        string             `json:"image_mime_type"`
-	AudioBase64          string             `json:"audio_base64"`
-	AudioMimeType        string             `json:"audio_mime_type"`
 	ContextNotes         string             `json:"context_notes"`
 	Provider             string             `json:"provider"`
 	Model                string             `json:"model"`
@@ -51,7 +49,6 @@ type DoubtResponse struct {
 	SessionTitle       string   `json:"session_title,omitempty"`
 	AssistantMessageID  string       `json:"assistant_message_id,omitempty"`
 	UserMessageImageURL string              `json:"user_message_image_url,omitempty"`
-	SpokenTranscript    string              `json:"spoken_transcript,omitempty"`
 	Blocks              []AiBlockDto        `json:"blocks,omitempty"`
 	ReferenceImages     []ReferenceImageDto `json:"reference_images,omitempty"`
 }
@@ -307,16 +304,6 @@ type MindMapToFlashcardRequest struct {
 	CardCount  int         `json:"card_count" validate:"omitempty,min=3,max=20"`
 	Difficulty string      `json:"difficulty" validate:"omitempty,oneof=easy medium hard"`
 	SaveDeck   bool        `json:"save_deck"`
-}
-
-type ExportMindMapPDFRequest struct {
-	Title     string      `json:"title"`
-	Concept   string      `json:"concept"`
-	Archetype string      `json:"archetype,omitempty"`
-	Summary   string      `json:"summary,omitempty"`
-	Nodes     []GraphNode `json:"nodes"`
-	Edges     []GraphEdge `json:"edges"`
-	PaperSize string      `json:"paper_size,omitempty"` // "A4" | "A3"
 }
 
 type ExpandNodeRequest struct {

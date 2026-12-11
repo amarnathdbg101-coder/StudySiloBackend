@@ -304,7 +304,7 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 		answerText, err = s.generateText(ctx, req.APIKey, provider, modelName, systemPrompt, userQuery, onChunk)
 	}
 
-	if onChunk != nil && (req.ImageBase64 != "" || req.AudioBase64 != "") && err == nil && answerText != "" {
+	if onChunk != nil && req.ImageBase64 != "" && err == nil && answerText != "" {
 		onChunk(answerText)
 	}
 	if err != nil {
@@ -343,7 +343,6 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 		FollowUpChips:       followUpChips,
 		ActiveProvider:      provider,
 		ActiveModel:         modelName,
-		SpokenTranscript:    "",
 		Blocks:              parsedBlocks,
 		UserMessageImageURL: uploadedImageURL,
 		ReferenceImages:     refImages,

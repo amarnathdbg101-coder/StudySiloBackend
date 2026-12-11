@@ -21,7 +21,6 @@ type DiagramService interface {
 	ExpandNode(ctx context.Context, userID string, req dto.ExpandNodeRequest) (*dto.ExpandNodeResponse, error)
 	GenerateQuizFromMindMap(ctx context.Context, userID string, req dto.MindMapToQuizRequest) (*model.Quiz, error)
 	GenerateFlashcardsFromMindMap(ctx context.Context, userID string, req dto.MindMapToFlashcardRequest) (*dto.GenerateFlashcardDeckResponse, error)
-	ExportMindMapPDF(ctx context.Context, req dto.ExportMindMapPDFRequest) ([]byte, error)
 	SaveMindMap(ctx context.Context, userID string, req dto.SaveMindMapRequest) (*dto.SavedMindMapResponse, error)
 	GetMindMap(ctx context.Context, userID, id string) (*dto.SavedMindMapResponse, error)
 	ListMindMaps(ctx context.Context, userID string, search string, limit, offset int) ([]dto.SavedMindMapSummary, int, error)
@@ -35,7 +34,6 @@ type diagramService struct {
 	mindMapRepo   repository.MindMapRepository
 	quizRepo      repository.QuizRepository
 	flashcardRepo repository.FlashcardRepository
-	pdfService    PDFExportService
 	cache         *DiagramCache
 }
 
@@ -44,14 +42,12 @@ func NewDiagramService(
 	mindMapRepo repository.MindMapRepository,
 	quizRepo repository.QuizRepository,
 	flashcardRepo repository.FlashcardRepository,
-	pdfService PDFExportService,
 ) DiagramService {
 	return &diagramService{
 		orchestrator:  orchestrator,
 		mindMapRepo:   mindMapRepo,
 		quizRepo:      quizRepo,
 		flashcardRepo: flashcardRepo,
-		pdfService:    pdfService,
 		cache:         NewDiagramCache(300, 24*time.Hour),
 	}
 }
@@ -1882,13 +1878,6 @@ func buildDomainSmartMindMap(concept, diagramType string) dto.DiagramResponse {
 	resp.Nodes = append([]dto.GraphNode{rootNode}, resp.Nodes...)
 	resp.Root = rootTreeNode
 	return resp
-}
-
-func (s *diagramService) ExportMindMapPDF(ctx context.Context, req dto.ExportMindMapPDFRequest) ([]byte, error) {
-	if s.pdfService == nil {
-		return nil, errors.New("pdf export service is not initialized")
-	}
-	return s.pdfService.ExportMindMapPoster(ctx, req)
 }
 
 func (s *diagramService) GenerateQuizFromMindMap(ctx context.Context, userID string, req dto.MindMapToQuizRequest) (*model.Quiz, error) {

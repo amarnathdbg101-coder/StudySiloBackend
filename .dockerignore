@@ -1,7 +1,9 @@
 bin/
 tmp/
 .git/
+.idea/
 .env
 *.log
 *.exe
+*.md
 docs/*.html

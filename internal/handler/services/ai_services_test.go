@@ -383,7 +383,7 @@ func TestNotesAnalyzerService_Analyze(t *testing.T) {
 
 func TestDiagramService_Generate(t *testing.T) {
 	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	diagService := NewDiagramService(orch, nil, nil, nil, nil)
+	diagService := NewDiagramService(orch, nil, nil, nil)
 
 	ctx := context.Background()
 	req := dto.DiagramRequest{
@@ -476,7 +476,7 @@ func (m *mockMindMapRepo) TogglePin(ctx context.Context, userID, id string) (*mo
 func TestDiagramService_MindMapCRUD(t *testing.T) {
 	repo := &mockMindMapRepo{maps: make(map[string]*model.MindMap)}
 	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	diagService := NewDiagramService(orch, repo, nil, nil, nil)
+	diagService := NewDiagramService(orch, repo, nil, nil)
 	ctx := context.Background()
 	userID := "user-student-1"
 
@@ -549,7 +549,7 @@ func TestDiagramService_MindMapCRUD(t *testing.T) {
 
 func TestDiagramService_Archetypes(t *testing.T) {
 	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	diagService := NewDiagramService(orch, nil, nil, nil, nil)
+	diagService := NewDiagramService(orch, nil, nil, nil)
 	ctx := context.Background()
 
 	testCases := []struct {
@@ -605,8 +605,7 @@ func TestDiagramService_Archetypes(t *testing.T) {
 
 func TestDiagramService_QuizAndFlashcards(t *testing.T) {
 	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	pdfService := NewPDFExportService(nil, nil)
-	diagService := NewDiagramService(orch, nil, nil, nil, pdfService)
+	diagService := NewDiagramService(orch, nil, nil, nil)
 	ctx := context.Background()
 
 	diag, err := diagService.GenerateDiagram(ctx, "user-1", dto.DiagramRequest{
@@ -648,29 +647,11 @@ func TestDiagramService_QuizAndFlashcards(t *testing.T) {
 	if deck == nil || len(deck.Cards) == 0 {
 		t.Fatal("expected flashcards generated from mind map")
 	}
-
-	// 3. Export PDF Poster
-	pdfBytes, err := diagService.ExportMindMapPDF(ctx, dto.ExportMindMapPDFRequest{
-		Title:     diag.Title,
-		Concept:   diag.Concept,
-		Archetype: diag.Archetype,
-		Summary:   diag.Summary,
-		Nodes:     diag.Nodes,
-		Edges:     diag.Edges,
-		PaperSize: "A4",
-	})
-	if err != nil {
-		t.Fatalf("failed to export mind map PDF poster: %v", err)
-	}
-	if len(pdfBytes) < 500 {
-		t.Errorf("exported PDF too small (%d bytes), expected > 500", len(pdfBytes))
-	}
 }
 
 func TestDiagramService_ExpandNodeSaturation(t *testing.T) {
 	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	pdfService := NewPDFExportService(nil, nil)
-	diagService := NewDiagramService(orch, nil, nil, nil, pdfService)
+	diagService := NewDiagramService(orch, nil, nil, nil)
 	ctx := context.Background()
 
 	// 1. Asymptotic complexity leaf node WITHOUT force should be marked saturated

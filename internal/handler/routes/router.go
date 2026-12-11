@@ -83,8 +83,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	authService := services.NewAuthService(userRepo)
 	aiTutorService := services.NewAITutorService(aiOrchestrator, chatRepo, cognitiveRepo).WithDoubtCache(doubtCacheRepo)
 	notesAnalyzerService := services.NewNotesAnalyzerService(aiOrchestrator, noteRepo)
-	pdfExportService := services.NewPDFExportService(noteRepo, quizRepo)
-	diagramService := services.NewDiagramService(aiOrchestrator, mindMapRepo, quizRepo, flashcardRepo, pdfExportService)
+	diagramService := services.NewDiagramService(aiOrchestrator, mindMapRepo, quizRepo, flashcardRepo)
 	flashcardService := services.NewFlashcardService(flashcardRepo, aiOrchestrator, logger)
 	quizService := services.NewQuizService(quizRepo, cognitiveRepo, aiOrchestrator)
 	studyPlanService := services.NewStudyPlanService(studyPlanRepo, aiRoadmapRepo, aiOrchestrator)
@@ -100,7 +99,6 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	studyPlanCtrl := controller.NewStudyPlanController(studyPlanService)
 	academicCtrl := controller.NewAcademicController(academicService)
 	syncCtrl := controller.NewSyncController(syncService)
-	exportCtrl := controller.NewExportController(pdfExportService)
 
 	// 6. API v1 Pure AI Routes
 	r.Route("/api/v1", func(r chi.Router) {
@@ -131,7 +129,6 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 				r.Post("/diagram/expand-node", aiCtrl.ExpandMindMapNode)
 				r.Post("/diagram/generate-quiz", aiCtrl.GenerateQuizFromMindMap)
 				r.Post("/diagram/generate-flashcards", aiCtrl.GenerateFlashcardsFromMindMap)
-				r.Post("/diagram/export-pdf", aiCtrl.ExportMindMapPDF)
 				r.Post("/flashcards/review", aiCtrl.ReviewFlashcard)
 				r.Post("/flashcards/generate", aiCtrl.GenerateFlashcardDeck)
 			})
@@ -149,7 +146,6 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 				r.Post("/mindmaps", aiCtrl.SaveMindMap)
 				r.Get("/mindmaps", aiCtrl.ListMindMaps)
 				r.Get("/mindmaps/{id}", aiCtrl.GetMindMap)
-				r.Get("/mindmaps/{id}/export-pdf", aiCtrl.ExportMindMapPDFByID)
 				r.Put("/mindmaps/{id}", aiCtrl.UpdateMindMap)
 				r.Delete("/mindmaps/{id}", aiCtrl.DeleteMindMap)
 				r.Patch("/mindmaps/{id}/pin", aiCtrl.TogglePinMindMap)
@@ -263,10 +259,6 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 
 			// Offline Delta Sync for Mobile Flutter Client
 			r.Get("/sync", syncCtrl.Sync)
-
-			// High-Fidelity PDF Export (Chromedp / Vector PDF)
-			r.Post("/export/pdf", exportCtrl.ExportPDF)
-			r.Get("/export/pdf", exportCtrl.ExportPDF)
 		})
 	})
 

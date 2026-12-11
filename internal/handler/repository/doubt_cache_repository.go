@@ -48,7 +48,7 @@ func ComputeDoubtCacheKey(req dto.DoubtRequest) string {
 		return ""
 	}
 	// Guard 2: Never cache requests with attachments or private notes
-	if req.ImageBase64 != "" || req.AudioBase64 != "" || strings.TrimSpace(req.ContextNotes) != "" {
+	if req.ImageBase64 != "" || strings.TrimSpace(req.ContextNotes) != "" {
 		return ""
 	}
 	// Guard 3: Never cache forced regenerations or edits
@@ -102,7 +102,7 @@ func (r *doubtCacheRepo) Get(ctx context.Context, queryHash, question, mode, lan
 	}
 
 	query := `
-		SELECT solution_markdown, spoken_transcript, core_concept, common_pitfalls, follow_up_chips, active_provider, model
+		SELECT solution_markdown, core_concept, common_pitfalls, follow_up_chips, active_provider, model
 		FROM ai_doubt_cache
 		WHERE query_hash = $1
 		  AND LOWER(TRIM(question)) = LOWER(TRIM($2))
@@ -114,7 +114,6 @@ func (r *doubtCacheRepo) Get(ctx context.Context, queryHash, question, mode, lan
 
 	var (
 		solutionMarkdown string
-		spokenTranscript string
 		coreConcept      string
 		commonPitfalls   string
 		chipsJSON        []byte
@@ -124,7 +123,6 @@ func (r *doubtCacheRepo) Get(ctx context.Context, queryHash, question, mode, lan
 
 	err := r.db.QueryRow(ctx, query, queryHash, normalizedQ, mode, language).Scan(
 		&solutionMarkdown,
-		&spokenTranscript,
 		&coreConcept,
 		&commonPitfalls,
 		&chipsJSON,
@@ -156,7 +154,6 @@ func (r *doubtCacheRepo) Get(ctx context.Context, queryHash, question, mode, lan
 	return &dto.DoubtResponse{
 		Question:         question,
 		SolutionMarkdown: solutionMarkdown,
-		SpokenTranscript: spokenTranscript,
 		CoreConcept:      coreConcept,
 		CommonPitfalls:   commonPitfalls,
 		FollowUpChips:    chips,
@@ -203,7 +200,7 @@ func (r *doubtCacheRepo) Set(ctx context.Context, queryHash, question, mode, lan
 	`
 	_, err := r.db.Exec(ctx, query,
 		queryHash, normalizedQ, mode, language, modelName, resp.ActiveProvider,
-		resp.SolutionMarkdown, resp.SpokenTranscript, resp.CoreConcept, resp.CommonPitfalls,
+		resp.SolutionMarkdown, "", resp.CoreConcept, resp.CommonPitfalls,
 		chipsStr,
 	)
 	if err != nil {

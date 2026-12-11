@@ -1,9 +1,9 @@
 # Multi-stage production Dockerfile
 # Stage 1: Build binary
-FROM golang:alpine AS builder
+FROM golang:1.26-alpine AS builder
 
-# Enable automatic Go toolchain switching if required by go.mod
-ENV GOTOOLCHAIN=auto
+# Use the pinned image toolchain directly (avoids slow/heavy toolchain downloads on VPS)
+ENV GOTOOLCHAIN=local
 
 WORKDIR /app
 
@@ -15,10 +15,14 @@ RUN go mod download
 
 COPY . .
 
-# Build stripped binary
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /app/bin/api ./cmd/api
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /app/bin/migrate ./cmd/migrate
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o /app/bin/seed ./cmd/seed
+# Build stripped binaries with bounded memory & single-worker compilation (-p 1)
+# Prevents OOM kills on 1GB-2GB VPS instances when compiling heavy packages (cdproto, aws-sdk-go, swag)
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMEMLIMIT=450MiB GOGC=50 \
+    go build -p 1 -ldflags="-s -w" -o /app/bin/api ./cmd/api && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMEMLIMIT=450MiB GOGC=50 \
+    go build -p 1 -ldflags="-s -w" -o /app/bin/migrate ./cmd/migrate && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOMEMLIMIT=450MiB GOGC=50 \
+    go build -p 1 -ldflags="-s -w" -o /app/bin/seed ./cmd/seed
 
 # Stage 2: Minimal runtime image
 FROM alpine:3.20

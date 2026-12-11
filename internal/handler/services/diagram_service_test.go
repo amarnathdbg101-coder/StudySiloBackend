@@ -144,7 +144,7 @@ func TestBuildDomainSmartMindMap_WebTechnologySyllabus(t *testing.T) {
 func TestDiagramService_CacheHitFlow(t *testing.T) {
 	// Initialize diagram service with empty keys (offline mode)
 	orch := ai.NewOrchestrator(nil, nil, nil)
-	svc := NewDiagramService(orch, nil, nil, nil, nil)
+	svc := NewDiagramService(orch, nil, nil, nil)
 
 	ctx := context.Background()
 	req := dto.DiagramRequest{
@@ -177,7 +177,7 @@ func TestDiagramService_CacheHitFlow(t *testing.T) {
 
 func TestDiagramService_ExpandNode_TerminalSaturation(t *testing.T) {
 	orch := ai.NewOrchestrator(nil, nil, nil)
-	svc := NewDiagramService(orch, nil, nil, nil, nil)
+	svc := NewDiagramService(orch, nil, nil, nil)
 
 	ctx := context.Background()
 	req := dto.ExpandNodeRequest{
@@ -206,7 +206,7 @@ func TestDiagramService_ExpandNode_TerminalSaturation(t *testing.T) {
 
 func TestDiagramService_ExpandNode_CoordinatesCalculated(t *testing.T) {
 	orch := ai.NewOrchestrator(nil, nil, nil)
-	svc := NewDiagramService(orch, nil, nil, nil, nil)
+	svc := NewDiagramService(orch, nil, nil, nil)
 
 	ctx := context.Background()
 	req := dto.ExpandNodeRequest{

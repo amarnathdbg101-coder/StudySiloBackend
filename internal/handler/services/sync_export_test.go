@@ -1,12 +1,10 @@
 package services
 
 import (
-	"bytes"
 	"context"
 	"testing"
 	"time"
 
-	"goProjectStructure/internal/handler/dto"
 	"goProjectStructure/internal/handler/model"
 )
 
@@ -44,31 +42,5 @@ func TestSyncService_GetDelta(t *testing.T) {
 
 	if res.SyncedAt.IsZero() {
 		t.Error("expected non-zero SyncedAt timestamp")
-	}
-}
-
-func TestPDFExportService_ExportStudyPack(t *testing.T) {
-	noteRepo := &mockNoteRepo{}
-	quizRepo := &mockQuizRepo{quizzes: make(map[string]*model.Quiz)}
-	service := NewPDFExportService(noteRepo, quizRepo)
-
-	ctx := context.Background()
-	req := dto.ExportPDFRequest{
-		Title:   "Physics Kinematics Cheat Sheet",
-		Content: "# Motion in One Dimension\n\n- Position: $x(t)$\n- Velocity: $v = dx/dt$\n- Acceleration: $a = dv/dt$\n\n### Core Equations\n$v = u + at$\n$s = ut + 0.5at^2$",
-	}
-
-	pdfBytes, err := service.ExportStudyPack(ctx, "user-1", req)
-	if err != nil {
-		t.Fatalf("failed to generate PDF: %v", err)
-	}
-
-	if len(pdfBytes) < 100 {
-		t.Fatalf("generated PDF too small: %d bytes", len(pdfBytes))
-	}
-
-	// Verify standard PDF magic header bytes "%PDF-"
-	if !bytes.HasPrefix(pdfBytes, []byte("%PDF-")) {
-		t.Errorf("expected PDF header magic bytes, got: %s", string(pdfBytes[:8]))
 	}
 }
