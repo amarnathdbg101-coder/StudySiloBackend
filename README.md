@@ -65,6 +65,7 @@ Server default address: `http://localhost:8080`
   - `POST /api/v1/quizzes/generate` (Generate adaptive quiz on weak topics)
   - `GET /api/v1/quizzes/{id}` (Get quiz with questions)
   - `POST /api/v1/quizzes/{id}/submit` (Evaluate answers & update cognitive profile)
+  - Answer keys, explanations, and grading rubrics are returned only after submission.
 - **Student Cognitive Profile**:
   - `GET /api/v1/profile/cognitive` (Fetch cognitive memory profile)
   - `PUT /api/v1/profile/cognitive` (Update target exam & weak topics)

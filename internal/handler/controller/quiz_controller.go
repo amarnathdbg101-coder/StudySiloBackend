@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"goProjectStructure/internal/handler/dto"
@@ -134,7 +135,6 @@ func (c *QuizController) ListAttempts(w http.ResponseWriter, r *http.Request) {
 	reuse.Success(w, "quiz attempts retrieved successfully", attempts)
 }
 
-
 // SubmitQuiz evaluates answers and automatically updates the student's cognitive memory profile
 func (c *QuizController) SubmitQuiz(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.GetUserFromContext(r.Context())
@@ -157,6 +157,11 @@ func (c *QuizController) SubmitQuiz(w http.ResponseWriter, r *http.Request) {
 
 	result, err := c.quizService.SubmitQuiz(r.Context(), quizID, userID, req)
 	if err != nil {
+		var persistenceErr *services.QuizAttemptPersistenceError
+		if errors.As(err, &persistenceErr) {
+			reuse.Error(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		reuse.Error(w, http.StatusBadRequest, err.Error())
 		return
 	}

@@ -17,6 +17,7 @@ type Quiz struct {
 	TotalQuestions int             `json:"total_questions" db:"total_questions"`
 	CreatedAt      time.Time       `json:"created_at" db:"created_at"`
 	Questions      []*QuizQuestion `json:"questions"`
+	Persisted      bool            `json:"-" db:"-"`
 }
 
 // QuizQuestion represents an individual question (MCQ or Subjective) in a quiz/exam.
@@ -25,13 +26,13 @@ type QuizQuestion struct {
 	QuizID             string    `json:"quiz_id" db:"quiz_id"`
 	QuestionType       string    `json:"question_type" db:"question_type"` // "mcq" | "subjective"
 	QuestionText       string    `json:"question_text" db:"question_text"`
-	Options            []string  `json:"options" db:"options"` // 4 choices for MCQ, empty for subjective
-	CorrectOptionIndex int       `json:"correct_option_index" db:"correct_option_index"` // 0-3 for MCQ, -1 for subjective
-	Explanation        string    `json:"explanation" db:"explanation"`
-	TrapWarning        string    `json:"trap_warning" db:"trap_warning"`
-	ModelAnswer        string    `json:"model_answer,omitempty" db:"model_answer"` // Ideal full-marks answer for subjective
-	Rubric             []string  `json:"rubric,omitempty" db:"rubric"`             // Marking breakdown criteria for subjective
-	MaxMarks           int       `json:"max_marks" db:"max_marks"`                 // Marks weight (e.g. 1 for MCQ, 5 for subjective)
+	Options            []string  `json:"options" db:"options"`        // 4 choices for MCQ, empty for subjective
+	CorrectOptionIndex int       `json:"-" db:"correct_option_index"` // Never expose the answer key before submission.
+	Explanation        string    `json:"-" db:"explanation"`
+	TrapWarning        string    `json:"-" db:"trap_warning"`
+	ModelAnswer        string    `json:"-" db:"model_answer"` // Returned only in post-submission feedback.
+	Rubric             []string  `json:"-" db:"rubric"`
+	MaxMarks           int       `json:"max_marks" db:"max_marks"` // Marks weight (e.g. 1 for MCQ, 5 for subjective)
 	Difficulty         string    `json:"difficulty" db:"difficulty"`
 	Topic              string    `json:"topic" db:"topic"`
 	CreatedAt          time.Time `json:"created_at" db:"created_at"`
@@ -53,14 +54,14 @@ type QuizAttempt struct {
 
 // UserAnswer captures both MCQ selections and written subjective responses with AI grading.
 type UserAnswer struct {
-	QuestionID        string   `json:"question_id"`
-	QuestionType      string   `json:"question_type,omitempty"` // "mcq" | "subjective"
-	SelectedOption    int      `json:"selected_option"`         // For MCQ: 0-3 (or -1 if skipped)
-	AnswerText        string   `json:"answer_text,omitempty"`   // For Subjective: written answer
-	Score             int      `json:"score,omitempty"`         // Marks awarded
-	MaxMarks          int      `json:"max_marks,omitempty"`     // Total marks for question
-	IsCorrect         bool     `json:"is_correct"`              // True if correct or passing grade
-	Feedback          string   `json:"feedback,omitempty"`      // AI grading feedback
-	KeyPointsCovered  []string `json:"key_points_covered,omitempty"`
-	KeyPointsMissed   []string `json:"key_points_missed,omitempty"`
+	QuestionID       string   `json:"question_id"`
+	QuestionType     string   `json:"question_type,omitempty"` // "mcq" | "subjective"
+	SelectedOption   int      `json:"selected_option"`         // For MCQ: 0-3 (or -1 if skipped)
+	AnswerText       string   `json:"answer_text,omitempty"`   // For Subjective: written answer
+	Score            int      `json:"score,omitempty"`         // Marks awarded
+	MaxMarks         int      `json:"max_marks,omitempty"`     // Total marks for question
+	IsCorrect        bool     `json:"is_correct"`              // True if correct or passing grade
+	Feedback         string   `json:"feedback,omitempty"`      // AI grading feedback
+	KeyPointsCovered []string `json:"key_points_covered,omitempty"`
+	KeyPointsMissed  []string `json:"key_points_missed,omitempty"`
 }

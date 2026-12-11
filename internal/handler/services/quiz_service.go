@@ -31,6 +31,18 @@ type QuizService interface {
 	UpdateCognitiveProfile(ctx context.Context, userID string, req dto.UpdateCognitiveProfileRequest) (*model.CognitiveProfile, error)
 }
 
+type QuizAttemptPersistenceError struct {
+	Cause error
+}
+
+func (e *QuizAttemptPersistenceError) Error() string {
+	return fmt.Sprintf("failed to save quiz attempt: %v", e.Cause)
+}
+
+func (e *QuizAttemptPersistenceError) Unwrap() error {
+	return e.Cause
+}
+
 type quizService struct {
 	quizRepo      repository.QuizRepository
 	cognitiveRepo repository.CognitiveRepository
@@ -99,8 +111,8 @@ func (s *quizService) GenerateQuiz(ctx context.Context, userID string, req dto.G
 	if qCount <= 0 {
 		qCount = 5
 	}
-	if qCount > 15 {
-		qCount = 15
+	if qCount > 25 {
+		qCount = 25
 	}
 	difficulty := strings.ToLower(strings.TrimSpace(req.Difficulty))
 	if difficulty == "" {
@@ -308,6 +320,9 @@ RULES:
 			questions = append(questions, f)
 		}
 	}
+	if len(questions) > qCount {
+		questions = questions[:qCount]
+	}
 
 	quizID := uuid.New().String()
 	for i, q := range questions {
@@ -398,6 +413,7 @@ RULES:
 			zap.L().Warn("Could not persist quiz to database (FK constraint or guest session), using in-memory session", zap.Error(err))
 		} else {
 			quiz.ID = dbQuiz.ID
+			quiz.Persisted = true
 			s.saveInMemoryQuiz(quiz)
 		}
 	}
@@ -408,12 +424,15 @@ RULES:
 func (s *quizService) GetQuiz(ctx context.Context, id, userID string) (*model.Quiz, error) {
 	if isValidUUID(id) && userID != "" && userID != "guest-user" && s.quizRepo != nil {
 		q, err := s.quizRepo.GetQuizByID(ctx, id, userID)
-		if err == nil && q != nil && len(q.Questions) > 0 {
+		if err == nil && q != nil {
+			q.Persisted = true
 			return q, nil
 		}
 	}
 	if q := s.getInMemoryQuiz(id); q != nil {
-		return q, nil
+		if q.UserID == userID {
+			return q, nil
+		}
 	}
 	return nil, errors.New("quiz not found")
 }
@@ -436,7 +455,7 @@ func (s *quizService) ListQuizzes(ctx context.Context, userID string) ([]*model.
 	s.memQuizzes.Range(func(key, val interface{}) bool {
 		q, ok := val.(*model.Quiz)
 		if ok && q != nil && !seen[q.ID] {
-			if userID == "" || userID == "guest-user" || q.UserID == userID {
+			if q.UserID == userID {
 				list = append([]*model.Quiz{q}, list...)
 				seen[q.ID] = true
 			}
@@ -449,10 +468,16 @@ func (s *quizService) ListQuizzes(ctx context.Context, userID string) ([]*model.
 
 // DeleteQuiz deletes a quiz by ID from database and memory
 func (s *quizService) DeleteQuiz(ctx context.Context, id, userID string) error {
-	s.memQuizzes.Delete(id)
-	if isValidUUID(id) && userID != "" && userID != "guest-user" && s.quizRepo != nil {
-		return s.quizRepo.DeleteQuiz(ctx, id, userID)
+	q := s.getInMemoryQuiz(id)
+	if q != nil && q.UserID != userID {
+		return errors.New("quiz not found")
 	}
+	if (q == nil || q.Persisted) && isValidUUID(id) && userID != "" && userID != "guest-user" && s.quizRepo != nil {
+		if err := s.quizRepo.DeleteQuiz(ctx, id, userID); err != nil {
+			return err
+		}
+	}
+	s.memQuizzes.Delete(id)
 	return nil
 }
 
@@ -464,18 +489,30 @@ func (s *quizService) ListAttempts(ctx context.Context, userID, quizID string) (
 	return []*model.QuizAttempt{}, nil
 }
 
-
 func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto.SubmitQuizRequest) (*dto.QuizSubmissionResponse, error) {
 	quiz, err := s.GetQuiz(ctx, id, userID)
-	if err != nil || quiz == nil {
-		quiz = s.getInMemoryQuiz(id)
+	if err != nil {
+		return nil, err
 	}
-	if quiz == nil {
-		return nil, errors.New("quiz not found or session expired")
+	if len(req.Answers) == 0 {
+		return nil, errors.New("at least one answer is required")
+	}
+	if req.TimeTakenSeconds < 0 {
+		return nil, errors.New("time_taken_seconds cannot be negative")
+	}
+	questionIDs := make(map[string]bool, len(quiz.Questions))
+	for _, question := range quiz.Questions {
+		questionIDs[question.ID] = true
 	}
 
 	ansMap := make(map[string]dto.QuestionAnswerInput)
 	for _, a := range req.Answers {
+		if !questionIDs[a.QuestionID] {
+			return nil, fmt.Errorf("answer references unknown question %q", a.QuestionID)
+		}
+		if _, exists := ansMap[a.QuestionID]; exists {
+			return nil, fmt.Errorf("duplicate answer for question %q", a.QuestionID)
+		}
 		ansMap[a.QuestionID] = a
 	}
 
@@ -523,6 +560,9 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 				qType = "subjective"
 			}
 		}
+		if qType != "subjective" && (len(q.Options) != 4 || q.CorrectOptionIndex < 0 || q.CorrectOptionIndex >= len(q.Options)) {
+			return nil, fmt.Errorf("quiz contains an invalid multiple-choice question %q", q.ID)
+		}
 
 		if !hasAns {
 			evalResults[i] = evalResult{
@@ -540,6 +580,9 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 		studentText := strings.TrimSpace(ans.AnswerText)
 
 		if qType == "subjective" {
+			if ans.QuestionType != "" && ans.QuestionType != qType {
+				return nil, fmt.Errorf("answer type does not match question %q", q.ID)
+			}
 			if studentText == "" {
 				evalResults[i] = evalResult{
 					score:           0,
@@ -571,8 +614,14 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 				}
 			}(i, q, studentText, maxMarks)
 		} else {
+			if ans.QuestionType != "" && ans.QuestionType != qType {
+				return nil, fmt.Errorf("answer type does not match question %q", q.ID)
+			}
+			if studentSelected < -1 || studentSelected >= len(q.Options) {
+				return nil, fmt.Errorf("selected option is out of range for question %q", q.ID)
+			}
 			// Fast deterministic grading for Multiple Choice Questions (MCQ)
-			if studentSelected < 0 || studentSelected >= len(q.Options) {
+			if studentSelected == -1 {
 				evalResults[i] = evalResult{
 					score:           0,
 					maxMarks:        maxMarks,
@@ -693,31 +742,27 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 		TimeTakenSeconds:    req.TimeTakenSeconds,
 	}
 
-	// ⚡ Go Concurrency: Persist quiz attempt and update student cognitive profile in parallel
 	var updatedProfile *model.CognitiveProfile
 
 	if userID != "" && userID != "guest-user" {
-		var wg sync.WaitGroup
-
-		if isValidUUID(id) && s.quizRepo != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				_ = s.quizRepo.SaveAttempt(ctx, attempt)
-			}()
+		if quiz.Persisted && s.quizRepo != nil {
+			if err := s.quizRepo.SaveAttempt(ctx, attempt); err != nil {
+				return nil, &QuizAttemptPersistenceError{Cause: err}
+			}
 		}
 
 		if s.cognitiveRepo != nil {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				if p, err := s.cognitiveRepo.RecordQuizResult(ctx, userID, percentage, weakTopics, strongTopics, nil); err == nil {
-					updatedProfile = p
-				}
-			}()
+			p, err := s.cognitiveRepo.RecordQuizResult(ctx, userID, percentage, weakTopics, strongTopics, nil)
+			if err != nil {
+				zap.L().Warn("Could not update cognitive profile after quiz submission",
+					zap.String("user_id", userID),
+					zap.String("quiz_id", id),
+					zap.Error(err),
+				)
+			} else {
+				updatedProfile = p
+			}
 		}
-
-		wg.Wait()
 	}
 
 	if updatedProfile == nil {
@@ -1237,7 +1282,7 @@ func extractQuestionFromMap(m map[string]interface{}, defaultTopic, defaultDiffi
 		}
 	}
 
-	correctIdx := 0
+	correctIdx := -1
 	if qType == "subjective" {
 		correctIdx = -1
 		options = []string{}
@@ -1262,19 +1307,21 @@ func extractQuestionFromMap(m map[string]interface{}, defaultTopic, defaultDiffi
 			}
 		}
 	} else {
-		if len(options) < 2 {
+		if len(options) != 4 {
 			return nil
 		}
 		if maxMarks <= 0 {
 			maxMarks = 1
 		}
 		foundCorrect := false
-		for _, k := range []string{"correct_option_index", "correct_answer_index", "answer_index", "correct_index", "answer"} {
+		for _, k := range []string{"correct_option_index", "correct_answer_index", "answer_index", "correct_index", "correct_answer", "answer"} {
 			if val, ok := m[k]; ok {
 				switch v := val.(type) {
 				case float64:
-					correctIdx = int(v)
-					foundCorrect = true
+					if v == float64(int(v)) {
+						correctIdx = int(v)
+						foundCorrect = true
+					}
 				case int:
 					correctIdx = v
 					foundCorrect = true
@@ -1286,6 +1333,14 @@ func extractQuestionFromMap(m map[string]interface{}, defaultTopic, defaultDiffi
 					} else if idx, err := strconv.Atoi(v); err == nil {
 						correctIdx = idx
 						foundCorrect = true
+					} else {
+						for optionIndex, option := range options {
+							if strings.EqualFold(strings.TrimSpace(option), strings.TrimSpace(v)) {
+								correctIdx = optionIndex
+								foundCorrect = true
+								break
+							}
+						}
 					}
 				}
 				if foundCorrect {
@@ -1293,8 +1348,8 @@ func extractQuestionFromMap(m map[string]interface{}, defaultTopic, defaultDiffi
 				}
 			}
 		}
-		if correctIdx < 0 || correctIdx >= len(options) {
-			correctIdx = 0
+		if !foundCorrect || correctIdx < 0 || correctIdx >= len(options) {
+			return nil
 		}
 	}
 

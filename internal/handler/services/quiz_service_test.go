@@ -2,6 +2,8 @@ package services
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -12,8 +14,9 @@ import (
 )
 
 type mockQuizRepo struct {
-	quizzes  map[string]*model.Quiz
-	attempts []*model.QuizAttempt
+	quizzes        map[string]*model.Quiz
+	attempts       []*model.QuizAttempt
+	saveAttemptErr error
 }
 
 func (m *mockQuizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz, questions []*model.QuizQuestion) error {
@@ -47,6 +50,9 @@ func (m *mockQuizRepo) ListQuizzesByUser(ctx context.Context, userID string) ([]
 }
 
 func (m *mockQuizRepo) SaveAttempt(ctx context.Context, attempt *model.QuizAttempt) error {
+	if m.saveAttemptErr != nil {
+		return m.saveAttemptErr
+	}
 	attempt.ID = "att-1"
 	m.attempts = append(m.attempts, attempt)
 	return nil
@@ -169,7 +175,7 @@ func TestQuizService_GenerateAndSubmitFlow(t *testing.T) {
 	subReq := dto.SubmitQuizRequest{
 		TimeTakenSeconds: 45,
 		Answers: []dto.QuestionAnswerInput{
-			{QuestionID: q1.ID, SelectedOption: q1.CorrectOptionIndex},      // Correct
+			{QuestionID: q1.ID, SelectedOption: q1.CorrectOptionIndex},           // Correct
 			{QuestionID: q2.ID, SelectedOption: (q2.CorrectOptionIndex + 1) % 4}, // Wrong
 		},
 	}
@@ -485,6 +491,7 @@ func TestQuizService_EarlySubmissionAndUnansweredQuestions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to generate quiz: %v", err)
 	}
+
 	if len(quiz.Questions) != 5 {
 		t.Fatalf("expected 5 questions, got %d", len(quiz.Questions))
 	}
@@ -544,3 +551,137 @@ func TestQuizService_EarlySubmissionAndUnansweredQuestions(t *testing.T) {
 	}
 }
 
+func TestQuizQuestionMarshalHidesAnswerKey(t *testing.T) {
+	question := model.QuizQuestion{
+		QuestionText:       "Which option is correct?",
+		Options:            []string{"A", "B", "C", "D"},
+		CorrectOptionIndex: 2,
+		Explanation:        "The correct answer is C.",
+		TrapWarning:        "Do not select A.",
+		ModelAnswer:        "The full model answer.",
+		Rubric:             []string{"Correct reasoning"},
+	}
+
+	data, err := json.Marshal(question)
+	if err != nil {
+		t.Fatalf("failed to marshal question: %v", err)
+	}
+	for _, privateField := range []string{
+		"correct_option_index", "explanation", "trap_warning", "model_answer", "rubric",
+	} {
+		if strings.Contains(string(data), privateField) {
+			t.Fatalf("quiz payload leaked %q: %s", privateField, data)
+		}
+	}
+}
+
+func TestQuizService_RejectsInvalidMCQFromAI(t *testing.T) {
+	raw := `{"questions":[
+		{"question_text":"Missing key","options":["A","B","C","D"],"explanation":"Explain"},
+		{"question_text":"Out of range","options":["A","B","C","D"],"correct_option_index":4},
+		{"question_text":"Too few options","options":["A","B"],"correct_option_index":0},
+		{"question_text":"Valid answer text","options":["A","Correct","C","D"],"correct_answer":"Correct"}
+	]}`
+
+	questions := parseAIQuizQuestions(raw, "topic", "medium")
+	if len(questions) != 1 {
+		t.Fatalf("expected only the valid MCQ to be retained, got %d", len(questions))
+	}
+	if questions[0].CorrectOptionIndex != 1 {
+		t.Fatalf("expected matching answer text to resolve to option 1, got %d", questions[0].CorrectOptionIndex)
+	}
+}
+
+func TestQuizService_RespectsSupportedQuestionCount(t *testing.T) {
+	svc := &quizService{}
+	for _, requested := range []int{25, 30} {
+		quiz, err := svc.GenerateQuiz(context.Background(), "guest-user", dto.GenerateQuizRequest{
+			Topic: "Thermodynamics", Difficulty: "easy", QuestionCount: requested,
+		})
+		if err != nil {
+			t.Fatalf("failed to generate quiz for count %d: %v", requested, err)
+		}
+		if len(quiz.Questions) != 25 {
+			t.Errorf("requested count %d: expected maximum 25 questions, got %d", requested, len(quiz.Questions))
+		}
+	}
+}
+
+func TestQuizService_EnforcesOwnershipAndAnswerIntegrity(t *testing.T) {
+	svc := &quizService{quizRepo: nil}
+	quiz := &model.Quiz{
+		ID:     "owned-quiz",
+		UserID: "owner",
+		Questions: []*model.QuizQuestion{{
+			ID: "question-1", QuestionType: "mcq",
+			Options: []string{"A", "B", "C", "D"}, CorrectOptionIndex: 0,
+			MaxMarks: 1,
+		}},
+	}
+	svc.saveInMemoryQuiz(quiz)
+
+	if _, err := svc.GetQuiz(context.Background(), quiz.ID, "other-user"); err == nil {
+		t.Fatal("expected quiz retrieval by a different user to be rejected")
+	}
+	if _, err := svc.SubmitQuiz(context.Background(), quiz.ID, "other-user", dto.SubmitQuizRequest{
+		Answers: []dto.QuestionAnswerInput{{QuestionID: "question-1", SelectedOption: 0}},
+	}); err == nil {
+		t.Fatal("expected submission by a different user to be rejected")
+	}
+	if err := svc.DeleteQuiz(context.Background(), quiz.ID, "other-user"); err == nil {
+		t.Fatal("expected deletion by a different user to be rejected")
+	}
+
+	tests := []struct {
+		name    string
+		answers []dto.QuestionAnswerInput
+	}{
+		{
+			name: "duplicate question",
+			answers: []dto.QuestionAnswerInput{
+				{QuestionID: "question-1", SelectedOption: 0},
+				{QuestionID: "question-1", SelectedOption: 1},
+			},
+		},
+		{
+			name:    "unknown question",
+			answers: []dto.QuestionAnswerInput{{QuestionID: "not-in-quiz", SelectedOption: 0}},
+		},
+		{
+			name:    "out of range option",
+			answers: []dto.QuestionAnswerInput{{QuestionID: "question-1", SelectedOption: 4}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := svc.SubmitQuiz(context.Background(), quiz.ID, "owner", dto.SubmitQuizRequest{Answers: tt.answers})
+			if err == nil {
+				t.Fatal("expected invalid submission to be rejected")
+			}
+		})
+	}
+}
+
+func TestQuizService_ReturnsAttemptPersistenceErrors(t *testing.T) {
+	repo := &mockQuizRepo{
+		quizzes:        make(map[string]*model.Quiz),
+		saveAttemptErr: errors.New("database unavailable"),
+	}
+	svc := NewQuizService(repo, &mockCognitiveRepo{profiles: make(map[string]*model.CognitiveProfile)}, nil)
+	quiz, err := svc.GenerateQuiz(context.Background(), "user-1", dto.GenerateQuizRequest{
+		Topic: "Thermodynamics", Difficulty: "easy", QuestionCount: 1,
+	})
+	if err != nil {
+		t.Fatalf("failed to generate quiz: %v", err)
+	}
+
+	_, err = svc.SubmitQuiz(context.Background(), quiz.ID, "user-1", dto.SubmitQuizRequest{
+		Answers: []dto.QuestionAnswerInput{{
+			QuestionID: quiz.Questions[0].ID, SelectedOption: quiz.Questions[0].CorrectOptionIndex,
+		}},
+	})
+	var persistenceErr *QuizAttemptPersistenceError
+	if !errors.As(err, &persistenceErr) {
+		t.Fatalf("expected explicit attempt persistence error, got %v", err)
+	}
+}
