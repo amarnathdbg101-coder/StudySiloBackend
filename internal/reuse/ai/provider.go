@@ -77,11 +77,25 @@ func getGeminiCandidates(primary string) []string {
 var fastAIHTTPClient = &http.Client{
 	Timeout: 90 * time.Second,
 	Transport: &http.Transport{
-		MaxIdleConns:        200,
-		MaxIdleConnsPerHost: 50,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 10 * time.Second,
-		ForceAttemptHTTP2:   true,
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   50,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     true,
+	},
+}
+
+// streamAIHTTPClient has no fixed total Timeout because SSE streams can legitimately
+// run for 1-3 minutes; connection & header timeouts + ctx deadlines protect against hangs.
+var streamAIHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		MaxIdleConns:          200,
+		MaxIdleConnsPerHost:   50,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     true,
 	},
 }
 
@@ -103,7 +117,9 @@ func (g *GeminiProvider) GenerateText(ctx context.Context, systemPrompt, userPro
 }
 
 func (g *GeminiProvider) GenerateTextStream(ctx context.Context, systemPrompt, userPrompt string, onChunk func(string)) (string, error) {
-	return g.generateTextStream(ctx, systemPrompt, userPrompt, g.rotator.KeyCount(), onChunk)
+	streamCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	return g.generateTextStream(streamCtx, systemPrompt, userPrompt, g.rotator.KeyCount(), onChunk)
 }
 
 func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, userPrompt string, remainingKeyAttempts int, onChunk func(string)) (string, error) {
@@ -125,7 +141,7 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 				"parts": []map[string]interface{}{{"text": userPrompt}},
 			}},
 			"generationConfig": map[string]interface{}{
-				"temperature":     0.35,
+				"temperature":     0.25,
 				"topP":            0.95,
 				"maxOutputTokens": 16384,
 			},
@@ -143,7 +159,11 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 		req.Header.Set("Accept", "text/event-stream")
 		req.Header.Set("x-goog-api-key", key)
 
-		resp, err := g.httpClient.Do(req)
+		client := streamAIHTTPClient
+		if g.httpClient != nil && g.httpClient != fastAIHTTPClient {
+			client = g.httpClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			continue
@@ -197,7 +217,8 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 
 			var event struct {
 				Candidates []struct {
-					Content struct {
+					FinishReason string `json:"finishReason"`
+					Content      struct {
 						Parts []struct {
 							Text string `json:"text"`
 						} `json:"parts"`
@@ -205,8 +226,7 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 				} `json:"candidates"`
 			}
 			if err := json.Unmarshal([]byte(payload), &event); err != nil {
-				resp.Body.Close()
-				return "", fmt.Errorf("invalid Gemini stream event: %w", err)
+				continue
 			}
 			if len(event.Candidates) == 0 {
 				continue
@@ -267,7 +287,7 @@ func (g *GeminiProvider) generateText(ctx context.Context, systemPrompt, userPro
 				},
 			},
 			"generationConfig": map[string]interface{}{
-				"temperature":     0.35,
+				"temperature":     0.25,
 				"topP":            0.95,
 				"maxOutputTokens": 16384,
 			},
@@ -285,7 +305,11 @@ func (g *GeminiProvider) generateText(ctx context.Context, systemPrompt, userPro
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", key)
 
-		resp, err := g.httpClient.Do(req)
+		client := streamAIHTTPClient
+		if g.httpClient != nil && g.httpClient != fastAIHTTPClient {
+			client = g.httpClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			markKeyError = true
@@ -427,7 +451,7 @@ func (g *GeminiProvider) generateVision(ctx context.Context, systemPrompt, userP
 				},
 			},
 			"generationConfig": map[string]interface{}{
-				"temperature":     0.35,
+				"temperature":     0.25,
 				"topP":            0.95,
 				"maxOutputTokens": 16384,
 			},
@@ -445,7 +469,11 @@ func (g *GeminiProvider) generateVision(ctx context.Context, systemPrompt, userP
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", key)
 
-		resp, err := g.httpClient.Do(req)
+		client := streamAIHTTPClient
+		if g.httpClient != nil && g.httpClient != fastAIHTTPClient {
+			client = g.httpClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			markKeyError = true
@@ -554,7 +582,11 @@ func (g *GeminiProvider) generateTextJSON(ctx context.Context, systemPrompt, use
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("x-goog-api-key", key)
 
-		resp, err := g.httpClient.Do(req)
+		client := streamAIHTTPClient
+		if g.httpClient != nil && g.httpClient != fastAIHTTPClient {
+			client = g.httpClient
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
 			continue

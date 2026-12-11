@@ -14,7 +14,7 @@ import (
 	"go.uber.org/zap"
 )
 
-const imageCacheMinJaccard = 0.75
+const imageCacheMinJaccard = 0.66
 
 // ImageCacheRepository permanently caches verified Serper image results in PostgreSQL
 // so repeated or equivalent study queries consume zero Serper API tokens.

@@ -151,9 +151,11 @@ func (c *AIController) SolveDoubtStream(w http.ResponseWriter, r *http.Request) 
 	// do not write to ResponseWriter concurrently (prevents Go data races).
 	var writeMu sync.Mutex
 
+	rc := http.NewResponseController(w)
 	writeRaw := func(format string, a ...interface{}) {
 		writeMu.Lock()
 		defer writeMu.Unlock()
+		_ = rc.SetWriteDeadline(time.Now().Add(60 * time.Second))
 		_, _ = fmt.Fprintf(w, format, a...)
 		flusher.Flush()
 	}

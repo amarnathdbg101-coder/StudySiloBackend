@@ -19,6 +19,9 @@ func TestShouldFetchReferenceImages(t *testing.T) {
 		{"iska example do", false},
 		{"explain more", false},
 		{"fix this code: fmt.Println()", false},
+		{"Write a program to reverse a linked list", false},
+		{"Solve x^2 + 5x + 6 = 0", false},
+		{"Differentiate sin(x)", false},
 		{"DBMS kya hota hai", true},
 		{"Explain human heart anatomy", true},
 		{"What is OSI model in networking?", true},
@@ -104,7 +107,7 @@ func TestIsUsableImageURL(t *testing.T) {
 
 func TestNormalizeImageQuery(t *testing.T) {
 	c1, h1, _ := NormalizeImageQuery("DBMS kya hota hai?")
-	c2, h2, _ := NormalizeImageQuery("What is DBMS explain in detail")
+	c2, h2, _ := NormalizeImageQuery("DBMS definition and basics in hindi")
 	if c1 != "dbms" || c2 != "dbms" || h1 != h2 {
 		t.Errorf("expected identical canonical & hash for equivalent DBMS queries, got (%q,%q) vs (%q,%q)", c1, h1, c2, h2)
 	}

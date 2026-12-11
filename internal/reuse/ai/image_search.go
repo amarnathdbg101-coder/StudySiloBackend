@@ -99,8 +99,12 @@ var imageStopWords = map[string]bool{
 	"and": true, "or": true, "me": true, "please": true, "can": true, "could": true, "you": true, "your": true,
 	"detail": true, "details": true, "simple": true, "words": true, "notes": true, "note": true, "short": true,
 	"overview": true, "summary": true, "does": true, "do": true, "work": true, "works": true,
+	"process": true, "working": true, "mechanism": true, "concept": true, "definition": true, "meaning": true,
+	"basics": true, "basic": true, "introduction": true, "intro": true, "tutorial": true,
+	"example": true, "examples": true, "full": true, "complete": true, "easy": true,
 	"kya": true, "hai": true, "hain": true, "hota": true, "hoti": true, "hote": true,
 	"kaise": true, "kaun": true, "kab": true, "kahan": true, "samjhao": true, "samjha": true,
+	"kise": true, "kehte": true, "matlab": true, "tarika": true, "bhai": true, "sir": true,
 	"batao": true, "bataiye": true, "karo": true, "kare": true, "bare": true, "baare": true,
 	"ke": true, "ka": true, "ki": true, "ko": true, "se": true, "mein": true, "par": true,
 	"hindi": true, "hinglish": true, "english": true,
@@ -212,7 +216,7 @@ func ShouldFetchReferenceImages(question string) bool {
 		return false
 	}
 
-	// Skip pure code-debugging / translation / formatting utility requests unless they ask for visuals
+	// Skip pure code-generation / debugging / math-solving / essay prompts unless visuals are requested
 	wantsVisual := strings.Contains(lower, "image") ||
 		strings.Contains(lower, "photo") ||
 		strings.Contains(lower, "picture") ||
@@ -221,11 +225,26 @@ func ShouldFetchReferenceImages(question string) bool {
 		strings.Contains(lower, "structure") ||
 		strings.Contains(lower, "anatomy")
 
-	if !wantsVisual && (strings.HasPrefix(lower, "fix this code") ||
-		strings.HasPrefix(lower, "debug this") ||
-		strings.HasPrefix(lower, "translate ") ||
-		strings.HasPrefix(lower, "rewrite ")) {
-		return false
+	if !wantsVisual {
+		nonVisualPrefixes := []string{
+			"fix this code", "debug this", "translate ", "rewrite ",
+			"write a program", "write code", "write a code", "write a function",
+			"solve ", "calculate ", "evaluate ", "simplify ", "factorize ",
+			"differentiate ", "integrate ", "find the value of", "prove that ",
+			"write an essay", "write a letter", "create mcq", "generate quiz",
+		}
+		for _, p := range nonVisualPrefixes {
+			if strings.HasPrefix(lower, p) {
+				return false
+			}
+		}
+		if strings.Contains(lower, "program to ") ||
+			strings.Contains(lower, "code in python") ||
+			strings.Contains(lower, "code in java") ||
+			strings.Contains(lower, "code in c++") ||
+			strings.Contains(lower, "sql query") {
+			return false
+		}
 	}
 
 	return true
@@ -531,8 +550,13 @@ func searchSerperImages(ctx context.Context, query, apiKey string, maxResults in
 		}
 		seen[imgURL] = true
 
-		if !isUsableImageURL(thumbURL) {
-			thumbURL = imgURL
+		if !isUsableImageURL(thumbURL) || thumbURL == imgURL {
+			thumbURL = ""
+		}
+
+		title := strings.TrimSpace(item.Title)
+		if len(title) > 80 {
+			title = strings.TrimSpace(title[:77]) + "..."
 		}
 
 		source := strings.TrimSpace(item.Source)
@@ -544,7 +568,7 @@ func searchSerperImages(ctx context.Context, query, apiKey string, maxResults in
 		}
 
 		results = append(results, ReferenceImage{
-			Title:        strings.TrimSpace(item.Title),
+			Title:        title,
 			ImageURL:     imgURL,
 			ThumbnailURL: thumbURL,
 			Source:       source,
