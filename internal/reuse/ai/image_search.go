@@ -30,7 +30,7 @@ type imageCacheEntry struct {
 const (
 	imageCacheTTL     = 24 * time.Hour
 	imageCacheMaxSize = 500
-	imageHTTPTimeout  = 3 * time.Second
+	imageHTTPTimeout  = 4 * time.Second
 )
 
 var (
@@ -55,6 +55,48 @@ var blockedImageDomains = []string{
 	"stock.adobe.com",
 }
 
+// wikipediaIconSubstrings filters out Wikipedia/Wikimedia UI icons, maintenance badges, and logos.
+var wikipediaIconSubstrings = []string{
+	"ambox",
+	"commons-logo",
+	"wikibooks",
+	"wikiquote",
+	"wikisource",
+	"wikiversity",
+	"wiktionary",
+	"wikimedia",
+	"wikipedia",
+	"oojs",
+	"question_book",
+	"question book",
+	"semi-protection",
+	"symbol_category",
+	"symbol category",
+	"symbol_question",
+	"symbol question",
+	"people_icon",
+	"people icon",
+	"global_thinking",
+	"global thinking",
+	"edit-ltr",
+	"padlock",
+	"disambig",
+	"crystal_clear",
+	"folder_hexagonal",
+	"portal-",
+	"speakerlink",
+	"loudspeaker",
+	"flag_of",
+	"nuvola_",
+	"gnome-",
+	"gtk-",
+	"red_pog",
+	"blue_pog",
+	"increase2",
+	"decrease2",
+	"steady2",
+}
+
 // ShouldFetchReferenceImages decides with zero-LLM-latency whether a chat question
 // benefits from an educational reference image row.
 func ShouldFetchReferenceImages(question string) bool {
@@ -73,6 +115,18 @@ func ShouldFetchReferenceImages(question string) bool {
 	}
 	for _, phrase := range smallTalk {
 		if lower == phrase || lower == phrase+"!" || lower == phrase+"?" {
+			return false
+		}
+	}
+
+	// Skip vague follow-up prompts that have no standalone topic
+	vagueFollowUps := []string{
+		"explain more", "tell me more", "give example", "give an example",
+		"example do", "iska example do", "aur batao", "samjhao",
+		"in detail", "short me batao", "summarize", "summary",
+	}
+	for _, phrase := range vagueFollowUps {
+		if lower == phrase || lower == phrase+"?" {
 			return false
 		}
 	}
@@ -109,7 +163,7 @@ func ShouldFetchReferenceImages(question string) bool {
 }
 
 // technicalDiagramTerms are short acronyms/concepts that benefit from appending "diagram"
-// when searching for educational visuals, avoiding awkward queries for people/places.
+// when searching web image engines (like Serper/Google Images).
 var technicalDiagramTerms = map[string]bool{
 	"dbms": true, "rdbms": true, "osi": true, "tcp": true, "udp": true,
 	"http": true, "https": true, "dns": true, "sql": true, "api": true,
@@ -118,20 +172,20 @@ var technicalDiagramTerms = map[string]bool{
 	"er": true, "mvc": true, "rest": true, "os": true, "ip": true,
 }
 
-// BuildImageSearchQuery constructs a clean, high-precision educational image search query
-// from the canonical concept and raw question.
+// BuildImageSearchQuery constructs a clean canonical concept query.
+// Returns "" if no concrete educational concept could be extracted.
 func BuildImageSearchQuery(canonicalConcept, rawQuestion string) string {
 	concept := strings.TrimSpace(canonicalConcept)
 	if concept == "" || strings.EqualFold(concept, "General Concept") {
-		concept = strings.TrimSpace(rawQuestion)
+		return ""
 	}
 	if len(concept) > 80 {
 		concept = strings.TrimSpace(concept[:80])
 	}
-	if concept == "" {
-		return ""
-	}
+	return concept
+}
 
+func buildSerperImageQuery(concept, rawQuestion string) string {
 	lower := strings.ToLower(concept)
 	if strings.Contains(lower, "diagram") ||
 		strings.Contains(lower, "photo") ||
@@ -139,8 +193,6 @@ func BuildImageSearchQuery(canonicalConcept, rawQuestion string) string {
 		strings.Contains(lower, "architecture") {
 		return concept
 	}
-
-	// Only append "diagram" for short technical acronyms or explicit architecture/cycle/process questions
 	words := strings.Fields(lower)
 	rawLower := strings.ToLower(rawQuestion)
 	hasTechAcronym := len(words) <= 2 && func() bool {
@@ -165,17 +217,17 @@ func BuildImageSearchQuery(canonicalConcept, rawQuestion string) string {
 // SearchReferenceImages fetches relevant educational images using a hybrid pipeline:
 // 1) In-memory 24h TTL cache (0ms latency, saves quota)
 // 2) Serper.dev Google Images API (when serperKey is configured)
-// 3) Free Wikipedia/Wikimedia PageImages API fallback (when serperKey is empty or fails)
-func SearchReferenceImages(ctx context.Context, query, serperKey string, maxResults int) []ReferenceImage {
-	cleanQuery := strings.TrimSpace(query)
-	if cleanQuery == "" {
+// 3) Free Wikipedia exact-article images fallback (when serperKey is empty or fails)
+func SearchReferenceImages(ctx context.Context, concept, serperKey string, maxResults int) []ReferenceImage {
+	cleanConcept := strings.TrimSpace(concept)
+	if cleanConcept == "" || strings.EqualFold(cleanConcept, "General Concept") {
 		return nil
 	}
 	if maxResults <= 0 {
 		maxResults = 5
 	}
 
-	cacheKey := strings.ToLower(cleanQuery)
+	cacheKey := strings.ToLower(cleanConcept)
 	if cached, ok := getCachedImages(cacheKey); ok {
 		if len(cached) > maxResults {
 			return cached[:maxResults]
@@ -188,12 +240,13 @@ func SearchReferenceImages(ctx context.Context, query, serperKey string, maxResu
 
 	var results []ReferenceImage
 	if strings.TrimSpace(serperKey) != "" {
-		results = searchSerperImages(searchCtx, cleanQuery, strings.TrimSpace(serperKey), maxResults)
+		serperQuery := buildSerperImageQuery(cleanConcept, cleanConcept)
+		results = searchSerperImages(searchCtx, serperQuery, strings.TrimSpace(serperKey), maxResults)
 	}
 
-	// Automatic free fallback if Serper is not configured or returned nothing
+	// Automatic free fallback: fetch images directly from the exact matching Wikipedia article
 	if len(results) == 0 {
-		results = searchWikipediaImages(searchCtx, cleanQuery, maxResults)
+		results = searchWikipediaArticleImages(searchCtx, cleanConcept, maxResults)
 	}
 
 	if len(results) > 0 {
@@ -226,7 +279,6 @@ func setCachedImages(key string, images []ReferenceImage) {
 				delete(imageCache, k)
 			}
 		}
-		// If still full, evict one arbitrary entry to keep memory bounded
 		if len(imageCache) >= imageCacheMaxSize {
 			for k := range imageCache {
 				delete(imageCache, k)
@@ -337,117 +389,76 @@ func searchSerperImages(ctx context.Context, query, apiKey string, maxResults in
 	return results
 }
 
-func searchWikipediaImages(ctx context.Context, query string, maxResults int) []ReferenceImage {
-	// Wikipedia Search + PageImages returns crisp PNG/JPEG thumbnails (pithumbsize=640)
-	// even for SVG diagrams, making them directly renderable in Flutter Image.network.
-	endpoint := fmt.Sprintf(
-		"https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=%s&gsrlimit=%d&prop=pageimages|info&inprop=url&pithumbsize=640&format=json&origin=*",
-		url.QueryEscape(query),
-		maxResults*2,
-	)
+// searchWikipediaArticleImages resolves the exact Wikipedia article for the concept
+// and extracts only the high-resolution educational diagrams/photos embedded inside that article.
+func searchWikipediaArticleImages(ctx context.Context, concept string, maxResults int) []ReferenceImage {
+	// 1. Try direct title + redirect resolution first (e.g. "DBMS" -> "Database")
+	results := fetchImagesFromWikipediaTitle(ctx, concept, maxResults)
+	if len(results) > 0 {
+		return results
+	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err != nil {
+	// 2. Resolve best matching Wikipedia article title via OpenSearch
+	resolvedTitle := resolveWikipediaTitle(ctx, concept)
+	if resolvedTitle == "" || strings.EqualFold(resolvedTitle, concept) {
 		return nil
 	}
-	req.Header.Set("User-Agent", "StudySilo/1.0 (https://studysilo.in; educational-app)")
-
-	resp, err := imageSearchHTTPClient.Do(req)
-	if err != nil {
-		return nil
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil
-	}
-
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	if err != nil {
-		return nil
-	}
-
-	var parsed struct {
-		Query struct {
-			Pages map[string]struct {
-				Title     string `json:"title"`
-				Index     int    `json:"index"`
-				FullURL   string `json:"fullurl"`
-				Thumbnail struct {
-					Source string `json:"source"`
-					Width  int    `json:"width"`
-					Height int    `json:"height"`
-				} `json:"thumbnail"`
-			} `json:"pages"`
-		} `json:"query"`
-	}
-	if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
-		return nil
-	}
-
-	// Collect and order by Wikipedia search relevance index
-	type indexedPage struct {
-		index int
-		img   ReferenceImage
-	}
-	var ordered []indexedPage
-	for _, page := range parsed.Query.Pages {
-		thumb := strings.TrimSpace(page.Thumbnail.Source)
-		if !isUsableImageURL(thumb) {
-			continue
-		}
-		if page.Thumbnail.Width > 0 && page.Thumbnail.Width < 120 {
-			continue
-		}
-		ordered = append(ordered, indexedPage{
-			index: page.Index,
-			img: ReferenceImage{
-				Title:        strings.TrimSpace(page.Title),
-				ImageURL:     thumb,
-				ThumbnailURL: thumb,
-				Source:       "wikipedia.org",
-				Link:         strings.TrimSpace(page.FullURL),
-			},
-		})
-	}
-
-	// Simple insertion sort by search index (tiny slice <= 10)
-	for i := 1; i < len(ordered); i++ {
-		for j := i; j > 0 && ordered[j].index < ordered[j-1].index; j-- {
-			ordered[j], ordered[j-1] = ordered[j-1], ordered[j]
-		}
-	}
-
-	results := make([]ReferenceImage, 0, maxResults)
-	seen := make(map[string]bool)
-	for _, item := range ordered {
-		if seen[item.img.ImageURL] {
-			continue
-		}
-		seen[item.img.ImageURL] = true
-		results = append(results, item.img)
-		if len(results) >= maxResults {
-			return results
-		}
-	}
-
-	// Top up from Wikimedia Commons File namespace if Wikipedia articles returned fewer than maxResults
-	if len(results) < maxResults {
-		commons := searchWikimediaCommonsImages(ctx, query, maxResults-len(results), seen)
-		results = append(results, commons...)
-	}
-
-	return results
+	return fetchImagesFromWikipediaTitle(ctx, resolvedTitle, maxResults)
 }
 
-func searchWikimediaCommonsImages(ctx context.Context, query string, limit int, seen map[string]bool) []ReferenceImage {
-	if limit <= 0 {
-		return nil
-	}
+func resolveWikipediaTitle(ctx context.Context, concept string) string {
 	endpoint := fmt.Sprintf(
-		"https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=%s&gsrlimit=%d&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=640&format=json&origin=*",
-		url.QueryEscape(query),
-		limit*3,
+		"https://en.wikipedia.org/w/api.php?action=opensearch&search=%s&limit=3&redirects=resolve&format=json",
+		url.QueryEscape(concept),
+	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("User-Agent", "StudySilo/1.0 (https://studysilo.in; educational-app)")
+
+	resp, err := imageSearchHTTPClient.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return ""
+	}
+
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, 128*1024))
+	if err != nil {
+		return ""
+	}
+
+	// OpenSearch returns [query, [titles], [descriptions], [urls]]
+	var raw []json.RawMessage
+	if err := json.Unmarshal(bodyBytes, &raw); err != nil || len(raw) < 2 {
+		return ""
+	}
+
+	var titles []string
+	if err := json.Unmarshal(raw[1], &titles); err != nil || len(titles) == 0 {
+		return ""
+	}
+
+	for _, candidate := range titles {
+		lower := strings.ToLower(candidate)
+		if strings.Contains(lower, "disambiguation") || strings.HasPrefix(lower, "list of ") {
+			continue
+		}
+		if sharesKeyword(concept, candidate) {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func fetchImagesFromWikipediaTitle(ctx context.Context, title string, maxResults int) []ReferenceImage {
+	endpoint := fmt.Sprintf(
+		"https://en.wikipedia.org/w/api.php?action=query&titles=%s&redirects=1&generator=images&gimlimit=25&prop=imageinfo&iiprop=url|mime|size&iiurlwidth=640&format=json&origin=*",
+		url.QueryEscape(title),
 	)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
@@ -475,7 +486,6 @@ func searchWikimediaCommonsImages(ctx context.Context, query string, limit int, 
 		Query struct {
 			Pages map[string]struct {
 				Title     string `json:"title"`
-				Index     int    `json:"index"`
 				ImageInfo []struct {
 					URL            string `json:"url"`
 					ThumbURL       string `json:"thumburl"`
@@ -490,13 +500,11 @@ func searchWikimediaCommonsImages(ctx context.Context, query string, limit int, 
 		return nil
 	}
 
-	type indexedCommons struct {
-		index int
-		img   ReferenceImage
-	}
-	var ordered []indexedCommons
+	results := make([]ReferenceImage, 0, maxResults)
+	seen := make(map[string]bool)
+
 	for _, page := range parsed.Query.Pages {
-		if len(page.ImageInfo) == 0 {
+		if len(page.ImageInfo) == 0 || isWikipediaUIIcon(page.Title) {
 			continue
 		}
 		info := page.ImageInfo[0]
@@ -504,55 +512,68 @@ func searchWikimediaCommonsImages(ctx context.Context, query string, limit int, 
 		if !isUsableImageURL(thumb) {
 			continue
 		}
-		if info.ThumbWidth > 0 && info.ThumbWidth < 160 {
+		if info.ThumbWidth > 0 && info.ThumbWidth < 220 {
+			continue
+		}
+		if info.ThumbHeight > 0 && info.ThumbHeight < 140 {
 			continue
 		}
 		if seen[thumb] {
 			continue
 		}
+		seen[thumb] = true
 
-		// Clean "File:Some_Diagram.svg" -> "Some Diagram"
-		cleanTitle := strings.TrimPrefix(strings.TrimSpace(page.Title), "File:")
-		if dotIdx := strings.LastIndex(cleanTitle, "."); dotIdx > 0 {
-			cleanTitle = cleanTitle[:dotIdx]
-		}
-		cleanTitle = strings.ReplaceAll(cleanTitle, "_", " ")
-
+		cleanTitle := cleanWikimediaFileTitle(page.Title)
 		fullURL := strings.TrimSpace(info.URL)
 		if !isUsableImageURL(fullURL) {
 			fullURL = thumb
 		}
 
-		ordered = append(ordered, indexedCommons{
-			index: page.Index,
-			img: ReferenceImage{
-				Title:        cleanTitle,
-				ImageURL:     fullURL,
-				ThumbnailURL: thumb,
-				Source:       "commons.wikimedia.org",
-				Link:         strings.TrimSpace(info.DescriptionURL),
-			},
+		results = append(results, ReferenceImage{
+			Title:        cleanTitle,
+			ImageURL:     fullURL,
+			ThumbnailURL: thumb,
+			Source:       "wikipedia.org",
+			Link:         strings.TrimSpace(info.DescriptionURL),
 		})
-	}
-
-	for i := 1; i < len(ordered); i++ {
-		for j := i; j > 0 && ordered[j].index < ordered[j-1].index; j-- {
-			ordered[j], ordered[j-1] = ordered[j-1], ordered[j]
-		}
-	}
-
-	out := make([]ReferenceImage, 0, limit)
-	for _, item := range ordered {
-		if seen[item.img.ThumbnailURL] {
-			continue
-		}
-		seen[item.img.ThumbnailURL] = true
-		out = append(out, item.img)
-		if len(out) >= limit {
+		if len(results) >= maxResults {
 			break
 		}
 	}
-	return out
+
+	return results
+}
+
+func isWikipediaUIIcon(fileTitle string) bool {
+	lower := strings.ToLower(fileTitle)
+	for _, sub := range wikipediaIconSubstrings {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func cleanWikimediaFileTitle(fileTitle string) string {
+	clean := strings.TrimPrefix(strings.TrimSpace(fileTitle), "File:")
+	if dotIdx := strings.LastIndex(clean, "."); dotIdx > 0 {
+		clean = clean[:dotIdx]
+	}
+	clean = strings.ReplaceAll(clean, "_", " ")
+	clean = strings.TrimSuffix(clean, " SVG")
+	clean = strings.TrimSuffix(clean, " svg")
+	return strings.TrimSpace(clean)
+}
+
+func sharesKeyword(query, candidate string) bool {
+	qWords := strings.Fields(strings.ToLower(query))
+	cLower := strings.ToLower(candidate)
+	for _, w := range qWords {
+		if len(w) >= 3 && strings.Contains(cLower, w) {
+			return true
+		}
+	}
+	return false
 }
 
 func isUsableImageURL(raw string) bool {
@@ -560,7 +581,15 @@ func isUsableImageURL(raw string) bool {
 		return false
 	}
 	lower := strings.ToLower(raw)
-	if strings.Contains(lower, ".svg") || strings.HasPrefix(lower, "data:") {
+	if strings.HasPrefix(lower, "data:") {
+		return false
+	}
+	// Strip query string before checking file extension so Wikimedia .svg.png thumbnails are allowed
+	pathOnly := lower
+	if qIdx := strings.Index(pathOnly, "?"); qIdx != -1 {
+		pathOnly = pathOnly[:qIdx]
+	}
+	if strings.HasSuffix(pathOnly, ".svg") || strings.HasSuffix(pathOnly, ".pdf") {
 		return false
 	}
 	for _, domain := range blockedImageDomains {

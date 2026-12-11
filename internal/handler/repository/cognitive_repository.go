@@ -47,6 +47,10 @@ func (r *cognitiveRepo) GetByUserID(ctx context.Context, userID string) (*model.
 		}
 	}
 
+	if r == nil || r.db == nil {
+		return nil, nil
+	}
+
 	query := `
 		SELECT
 			user_id, target_exam, academic_level, weak_topics, strong_topics, exam_traps,
