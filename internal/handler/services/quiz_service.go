@@ -339,6 +339,9 @@ RULES:
 	if examDirective := buildExamPresetDirective(profile.TargetExam); examDirective != "" {
 		systemPrompt += "\n" + examDirective
 	}
+	if ci := strings.TrimSpace(profile.CustomInstructions); ci != "" {
+		systemPrompt += fmt.Sprintf("\n\nSTUDENT'S CUSTOM TEACHING & QUESTION STYLE DIRECTIVE (MANDATORY & HIGHEST PRIORITY):\n\"%s\"\nFollow this directive strictly while framing questions, hints, and explanations.", ci)
+	}
 
 	// Optional Internet-Grounded Question Sourcing via Serper.dev (2.5s tight cap so quiz start is never stalled)
 	webContext := ""
