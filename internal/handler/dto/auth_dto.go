@@ -14,6 +14,11 @@ type LoginRequest struct {
 	Password string `json:"password" validate:"required"`
 }
 
+type GoogleLoginRequest struct {
+	IDToken     string `json:"id_token"`
+	AccessToken string `json:"access_token"`
+}
+
 type AuthResponse struct {
 	Token string      `json:"token"`
 	User  *model.User `json:"user"`

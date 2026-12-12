@@ -109,6 +109,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 		r.Route("/auth", func(r chi.Router) {
 			r.With(middleware.AuthRateLimiter.Middleware()).Post("/register", authCtrl.Register)
 			r.With(middleware.AuthRateLimiter.Middleware()).Post("/login", authCtrl.Login)
+			r.With(middleware.AuthRateLimiter.Middleware()).Post("/google", authCtrl.GoogleLogin)
 
 			// Protected Auth routes
 			r.Group(func(r chi.Router) {
@@ -183,6 +184,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 			r.Use(middleware.OptionalJWTAuth(cfg.JwtSecret))
 			r.Get("/", quizCtrl.ListQuizzes)
 			r.Post("/generate", quizCtrl.GenerateQuiz)
+			r.Post("/generate/stream", quizCtrl.GenerateQuizStream)
 			r.Get("/attempts", quizCtrl.ListAttempts)
 			r.Get("/{id}", quizCtrl.GetQuiz)
 			r.Delete("/{id}", quizCtrl.DeleteQuiz)

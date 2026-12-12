@@ -15,13 +15,25 @@ import (
 	"goProjectStructure/internal/handler/repository"
 	"goProjectStructure/internal/middleware"
 	"goProjectStructure/internal/reuse/ai"
+	"goProjectStructure/internal/utils"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 )
 
+// QuizProgressEvent reports real-time batch generation progress over SSE.
+type QuizProgressEvent struct {
+	Stage            string `json:"stage"` // "searching_web" | "generating" | "saving"
+	Message          string `json:"message"`
+	CompletedBatches int    `json:"completed_batches"`
+	TotalBatches     int    `json:"total_batches"`
+	QuestionsReady   int    `json:"questions_ready"`
+	TargetQuestions  int    `json:"target_questions"`
+}
+
 type QuizService interface {
 	GenerateQuiz(ctx context.Context, userID string, req dto.GenerateQuizRequest) (*model.Quiz, error)
+	GenerateQuizStream(ctx context.Context, userID string, req dto.GenerateQuizRequest, onProgress func(QuizProgressEvent)) (*model.Quiz, error)
 	GetQuiz(ctx context.Context, id, userID string) (*model.Quiz, error)
 	ListQuizzes(ctx context.Context, userID string) ([]*model.Quiz, error)
 	DeleteQuiz(ctx context.Context, id, userID string) error
@@ -90,6 +102,16 @@ func (s *quizService) getInMemoryQuiz(id string) *model.Quiz {
 }
 
 func (s *quizService) GenerateQuiz(ctx context.Context, userID string, req dto.GenerateQuizRequest) (*model.Quiz, error) {
+	return s.GenerateQuizStream(ctx, userID, req, nil)
+}
+
+func (s *quizService) GenerateQuizStream(ctx context.Context, userID string, req dto.GenerateQuizRequest, onProgress func(QuizProgressEvent)) (*model.Quiz, error) {
+	emitProgress := func(ev QuizProgressEvent) {
+		if onProgress != nil {
+			onProgress(ev)
+		}
+	}
+
 	// 1. Fetch cognitive profile to inspect existing weak topics (graceful fallback if guest or not seeded)
 	var profile *model.CognitiveProfile
 	if userID != "" && userID != "guest-user" && s.cognitiveRepo != nil {
@@ -106,13 +128,16 @@ func (s *quizService) GenerateQuiz(ctx context.Context, userID string, req dto.G
 			WeakTopics:    []string{},
 		}
 	}
+	if strings.TrimSpace(req.ExamPreset) != "" {
+		profile.TargetExam = strings.TrimSpace(req.ExamPreset)
+	}
 
 	qCount := req.QuestionCount
 	if qCount <= 0 {
 		qCount = 5
 	}
-	if qCount > 25 {
-		qCount = 25
+	if qCount > 150 {
+		qCount = 150
 	}
 	difficulty := strings.ToLower(strings.TrimSpace(req.Difficulty))
 	if difficulty == "" {
@@ -120,9 +145,9 @@ func (s *quizService) GenerateQuiz(ctx context.Context, userID string, req dto.G
 	}
 
 	testType := strings.ToLower(strings.TrimSpace(req.TestType))
-	if testType == "" {
-		testType = "mcq"
-	} else if testType != "mcq" && testType != "subjective" && testType != "mixed" {
+	switch testType {
+	case "mcq", "true_false", "assertion_reason", "subjective", "mixed":
+	default:
 		testType = "mcq"
 	}
 
@@ -133,6 +158,59 @@ func (s *quizService) GenerateQuiz(ctx context.Context, userID string, req dto.G
 
 	var systemPrompt string
 	switch testType {
+	case "true_false":
+		systemPrompt = `You are an elite academic exam creator.
+Generate conceptual True/False questions strictly matching this JSON schema:
+{
+  "questions": [
+    {
+      "question_text": "Precise conceptual statement to evaluate as True or False (with LaTeX $...$ where helpful)",
+      "question_type": "true_false",
+      "options": ["True", "False"],
+      "correct_option_index": 0,
+      "max_marks": 1,
+      "explanation": "Clear explanation proving why the statement is True or False",
+      "trap_warning": "Common misconception or subtle edge case",
+      "difficulty": "easy | medium | hard",
+      "topic": "Specific sub-topic",
+      "source_url": ""
+    }
+  ]
+}
+RULES:
+1. Generate EXACTLY the requested question count.
+2. Every question MUST have "question_type": "true_false", "options": ["True", "False"], and correct_option_index 0 (True) or 1 (False).
+3. Return ONLY valid JSON.`
+
+	case "assertion_reason":
+		systemPrompt = `You are an elite competitive exam (UPSC/JEE/NEET/GATE) creator.
+Generate Assertion-Reason questions strictly matching this JSON schema:
+{
+  "questions": [
+    {
+      "question_text": "Assertion (A): <clear statement>\nReason (R): <clear reasoning statement>",
+      "question_type": "assertion_reason",
+      "options": [
+        "Both A and R are true, and R is the correct explanation of A",
+        "Both A and R are true, but R is NOT the correct explanation of A",
+        "A is true, but R is false",
+        "A is false, but R is true"
+      ],
+      "correct_option_index": 0,
+      "max_marks": 1,
+      "explanation": "Step-by-step verification of both Assertion and Reason",
+      "trap_warning": "Why students confuse option A and B on this concept",
+      "difficulty": "easy | medium | hard",
+      "topic": "Specific sub-topic",
+      "source_url": ""
+    }
+  ]
+}
+RULES:
+1. Generate EXACTLY the requested question count.
+2. Every question MUST have "question_type": "assertion_reason" and the 4 standard options above.
+3. Return ONLY valid JSON.`
+
 	case "subjective":
 		systemPrompt = `You are an elite, rigorous university professor and competitive exam creator.
 Generate an in-depth subjective examination strictly matching this JSON schema:
@@ -262,6 +340,28 @@ RULES:
 	userPrompt := fmt.Sprintf("Topic: %s\nTest Format: %s\nTarget Difficulty: %s%s\nExact Question Count: %d%s\nTarget Exam: %s\nAcademic Level: %s",
 		req.Topic, testType, difficulty, diffInstruction, qCount, weakContext, profile.TargetExam, profile.AcademicLevel)
 
+	// Optional Internet-Grounded Question Sourcing via Serper.dev
+	webContext := ""
+	if req.UseWebSources {
+		emitProgress(QuizProgressEvent{
+			Stage:           "searching_web",
+			Message:         fmt.Sprintf("Searching internet & PYQs for \"%s\"...", req.Topic),
+			TargetQuestions: qCount,
+		})
+		serperKeys := utils.MustLoad().SerperAPIKeys
+		if len(serperKeys) > 0 {
+			snippets := ai.SearchQuizWebSources(ctx, req.Topic, profile.TargetExam, testType, serperKeys, 10)
+			if len(snippets) > 0 {
+				var wb strings.Builder
+				wb.WriteString("\n\nREAL WEB & PYQ REFERENCE SOURCES (use these real exam patterns/concepts and include matching source_url when grounded):\n")
+				for idx, sn := range snippets {
+					wb.WriteString(fmt.Sprintf("%d. [%s] (%s) %s — %s\n", idx+1, sn.Domain, sn.URL, sn.Title, sn.Snippet))
+				}
+				webContext = wb.String()
+			}
+		}
+	}
+
 	var questions []*model.QuizQuestion
 
 	provider := strings.TrimSpace(req.Provider)
@@ -273,46 +373,112 @@ RULES:
 		modelName = "gemini-2.0-flash"
 	}
 
-	// Attempt AI generation using orchestrator
+	// Scalable Batch Generation (12 questions per batch, up to 3 concurrent workers for 100-150 Qs)
+	const batchSize = 12
 	if s.orchestrator != nil {
-		var aiText string
-		var err error
-
-		if req.APIKey != "" {
-			aiText, err = s.orchestrator.GenerateTextWithCustomKey(ctx, req.APIKey, provider, modelName, systemPrompt, userPrompt)
-		} else {
-			aiText, err = s.orchestrator.GenerateTextWithModel(ctx, provider, modelName, systemPrompt, userPrompt)
+		var batchCounts []int
+		remaining := qCount
+		for remaining > 0 {
+			take := batchSize
+			if remaining < take {
+				take = remaining
+			}
+			batchCounts = append(batchCounts, take)
+			remaining -= take
 		}
 
-		if err != nil {
-			zap.L().Warn("Quiz AI orchestrator generation failed",
-				zap.String("topic", req.Topic),
-				zap.String("provider", provider),
-				zap.String("model", modelName),
-				zap.Error(err),
-			)
-			// If custom key or model failed, try server-configured default provider as secondary attempt
-			if req.APIKey != "" {
-				if fallbackText, fbErr := s.orchestrator.GenerateText(ctx, systemPrompt, userPrompt); fbErr == nil && strings.TrimSpace(fallbackText) != "" {
-					aiText = fallbackText
-					err = nil
+		totalBatches := len(batchCounts)
+		emitProgress(QuizProgressEvent{
+			Stage:           "generating",
+			Message:         fmt.Sprintf("Generating %d questions across %d batch(es)...", qCount, totalBatches),
+			TotalBatches:    totalBatches,
+			TargetQuestions: qCount,
+		})
+
+		type batchResult struct {
+			idx       int
+			questions []*model.QuizQuestion
+		}
+		results := make([]batchResult, totalBatches)
+		sem := make(chan struct{}, 3)
+		var wg sync.WaitGroup
+		var progMu sync.Mutex
+		completedBatches := 0
+		readyCount := 0
+
+		for bIdx, bCount := range batchCounts {
+			wg.Add(1)
+			go func(idx, count int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+
+				batchFocus := ""
+				if totalBatches > 1 {
+					batchFocus = fmt.Sprintf("\nBatch %d of %d: Cover distinct sub-topics, angles, and unique questions not overlapping with other batches.", idx+1, totalBatches)
 				}
+				batchUserPrompt := fmt.Sprintf("Topic: %s\nTest Format: %s\nTarget Difficulty: %s%s\nExact Question Count: %d%s\nTarget Exam: %s\nAcademic Level: %s%s%s",
+					req.Topic, testType, difficulty, diffInstruction, count, weakContext, profile.TargetExam, profile.AcademicLevel, batchFocus, webContext)
+
+				parsed := s.generateQuizBatch(ctx, req.APIKey, provider, modelName, systemPrompt, batchUserPrompt, req.Topic, difficulty)
+				results[idx] = batchResult{idx: idx, questions: parsed}
+
+				progMu.Lock()
+				completedBatches++
+				readyCount += len(parsed)
+				if readyCount > qCount {
+					readyCount = qCount
+				}
+				emitProgress(QuizProgressEvent{
+					Stage:            "generating",
+					Message:          fmt.Sprintf("Batch %d/%d complete (%d/%d questions ready)", completedBatches, totalBatches, readyCount, qCount),
+					CompletedBatches: completedBatches,
+					TotalBatches:     totalBatches,
+					QuestionsReady:   readyCount,
+					TargetQuestions:  qCount,
+				})
+				progMu.Unlock()
+			}(bIdx, bCount)
+		}
+		wg.Wait()
+
+		// Merge and deduplicate across batches by normalized question stem
+		seenStem := make(map[string]bool)
+		for _, res := range results {
+			for _, q := range res.questions {
+				stem := normalizeQuestionStem(q.QuestionText)
+				if stem == "" || seenStem[stem] {
+					continue
+				}
+				seenStem[stem] = true
+				questions = append(questions, q)
 			}
 		}
 
-		if err == nil && strings.TrimSpace(aiText) != "" {
-			questions = parseAIQuizQuestions(aiText, req.Topic, difficulty)
-			zap.L().Info("Quiz AI generation finished",
-				zap.String("topic", req.Topic),
-				zap.String("test_type", testType),
-				zap.Int("questions_parsed", len(questions)),
-			)
+		// Top-up retry if deduplication or AI truncation left us short
+		if len(questions) < qCount {
+			needed := qCount - len(questions)
+			if needed > batchSize {
+				needed = batchSize
+			}
+			topUpPrompt := fmt.Sprintf("%s\nGenerate %d MORE unique questions avoiding any duplicates.", userPrompt, needed)
+			extra := s.generateQuizBatch(ctx, req.APIKey, provider, modelName, systemPrompt, topUpPrompt, req.Topic, difficulty)
+			for _, q := range extra {
+				if len(questions) >= qCount {
+					break
+				}
+				stem := normalizeQuestionStem(q.QuestionText)
+				if stem != "" && !seenStem[stem] {
+					seenStem[stem] = true
+					questions = append(questions, q)
+				}
+			}
 		}
 	}
 
-	// If AI output had missing items or failed, fill up to qCount with domain-intelligent questions
+	// Last-resort pad only if AI completely failed
 	if len(questions) < qCount {
-		fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, qCount)
+		fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, qCount-len(questions))
 		for _, f := range fallbacks {
 			if len(questions) >= qCount {
 				break
@@ -323,6 +489,15 @@ RULES:
 	if len(questions) > qCount {
 		questions = questions[:qCount]
 	}
+
+	emitProgress(QuizProgressEvent{
+		Stage:            "saving",
+		Message:          fmt.Sprintf("Saving %d questions to your Quiz Library...", len(questions)),
+		CompletedBatches: 1,
+		TotalBatches:     1,
+		QuestionsReady:   len(questions),
+		TargetQuestions:  qCount,
+	})
 
 	quizID := uuid.New().String()
 	for i, q := range questions {
@@ -419,6 +594,49 @@ RULES:
 	}
 
 	return quiz, nil
+}
+
+func (s *quizService) generateQuizBatch(
+	ctx context.Context,
+	apiKey, provider, modelName, systemPrompt, userPrompt, topic, difficulty string,
+) []*model.QuizQuestion {
+	var aiText string
+	var err error
+	if apiKey != "" {
+		aiText, err = s.orchestrator.GenerateTextWithCustomKey(ctx, apiKey, provider, modelName, systemPrompt, userPrompt)
+	} else {
+		aiText, err = s.orchestrator.GenerateTextWithModel(ctx, provider, modelName, systemPrompt, userPrompt)
+	}
+	if err != nil {
+		zap.L().Warn("Quiz AI batch generation failed",
+			zap.String("topic", topic),
+			zap.String("provider", provider),
+			zap.String("model", modelName),
+			zap.Error(err),
+		)
+		if apiKey != "" {
+			if fallbackText, fbErr := s.orchestrator.GenerateText(ctx, systemPrompt, userPrompt); fbErr == nil && strings.TrimSpace(fallbackText) != "" {
+				aiText = fallbackText
+				err = nil
+			}
+		}
+	}
+	if err != nil || strings.TrimSpace(aiText) == "" {
+		return nil
+	}
+	return parseAIQuizQuestions(aiText, topic, difficulty)
+}
+
+func normalizeQuestionStem(text string) string {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return ""
+	}
+	fields := strings.Fields(lower)
+	if len(fields) > 18 {
+		fields = fields[:18]
+	}
+	return strings.Join(fields, " ")
 }
 
 func (s *quizService) GetQuiz(ctx context.Context, id, userID string) (*model.Quiz, error) {
@@ -1393,6 +1611,16 @@ func extractQuestionFromMap(m map[string]interface{}, defaultTopic, defaultDiffi
 		}
 	}
 
+	sourceURL := ""
+	if val, ok := m["source_url"]; ok {
+		if s, ok := val.(string); ok {
+			trimmed := strings.TrimSpace(s)
+			if strings.HasPrefix(trimmed, "https://") || strings.HasPrefix(trimmed, "http://") {
+				sourceURL = trimmed
+			}
+		}
+	}
+
 	return &model.QuizQuestion{
 		QuestionText:       qText,
 		QuestionType:       qType,
@@ -1400,6 +1628,7 @@ func extractQuestionFromMap(m map[string]interface{}, defaultTopic, defaultDiffi
 		CorrectOptionIndex: correctIdx,
 		ModelAnswer:        modelAnswer,
 		Rubric:             rubric,
+		SourceURL:          sourceURL,
 		MaxMarks:           maxMarks,
 		Explanation:        explanation,
 		TrapWarning:        trapWarning,

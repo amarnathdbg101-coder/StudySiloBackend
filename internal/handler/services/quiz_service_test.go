@@ -594,15 +594,23 @@ func TestQuizService_RejectsInvalidMCQFromAI(t *testing.T) {
 
 func TestQuizService_RespectsSupportedQuestionCount(t *testing.T) {
 	svc := &quizService{}
-	for _, requested := range []int{25, 30} {
+	cases := []struct {
+		requested int
+		want      int
+	}{
+		{25, 25},
+		{100, 100},
+		{200, 150},
+	}
+	for _, tc := range cases {
 		quiz, err := svc.GenerateQuiz(context.Background(), "guest-user", dto.GenerateQuizRequest{
-			Topic: "Thermodynamics", Difficulty: "easy", QuestionCount: requested,
+			Topic: "Thermodynamics", Difficulty: "easy", QuestionCount: tc.requested,
 		})
 		if err != nil {
-			t.Fatalf("failed to generate quiz for count %d: %v", requested, err)
+			t.Fatalf("failed to generate quiz for count %d: %v", tc.requested, err)
 		}
-		if len(quiz.Questions) != 25 {
-			t.Errorf("requested count %d: expected maximum 25 questions, got %d", requested, len(quiz.Questions))
+		if len(quiz.Questions) != tc.want {
+			t.Errorf("requested count %d: expected %d questions, got %d", tc.requested, tc.want, len(quiz.Questions))
 		}
 	}
 }

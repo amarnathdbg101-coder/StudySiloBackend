@@ -35,6 +35,7 @@ type QuizQuestion struct {
 	MaxMarks           int       `json:"max_marks" db:"max_marks"` // Marks weight (e.g. 1 for MCQ, 5 for subjective)
 	Difficulty         string    `json:"difficulty" db:"difficulty"`
 	Topic              string    `json:"topic" db:"topic"`
+	SourceURL          string    `json:"source_url,omitempty" db:"source_url"`
 	CreatedAt          time.Time `json:"created_at" db:"created_at"`
 }
 

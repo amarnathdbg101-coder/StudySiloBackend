@@ -67,10 +67,10 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		}
 	}
 
-	// 2. Insert Questions (Supporting both MCQ and Subjective with rubric and model answers)
+	// 2. Insert Questions (Supporting both MCQ and Subjective with rubric, model answers, and source_url)
 	qQuery := `
-		INSERT INTO quiz_questions (quiz_id, question_type, question_text, options, correct_option_index, explanation, trap_warning, model_answer, rubric, max_marks, difficulty, topic, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NOW())
+		INSERT INTO quiz_questions (quiz_id, question_type, question_text, options, correct_option_index, explanation, trap_warning, model_answer, rubric, max_marks, difficulty, topic, source_url, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
 		RETURNING id, created_at
 	`
 	for _, q := range questions {
@@ -91,9 +91,9 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		if err := tx.QueryRow(ctx, qQuery,
 			quiz.ID, q.QuestionType, q.QuestionText, optJSON, q.CorrectOptionIndex,
 			q.Explanation, q.TrapWarning, q.ModelAnswer, rubricJSON, q.MaxMarks,
-			q.Difficulty, q.Topic,
+			q.Difficulty, q.Topic, q.SourceURL,
 		).Scan(&q.ID, &q.CreatedAt); err != nil {
-			// Fallback for legacy schema
+			// Fallback for legacy schema without source_url or subjective columns
 			legacyQQuery := `
 				INSERT INTO quiz_questions (quiz_id, question_text, options, correct_option_index, explanation, trap_warning, difficulty, topic, created_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
@@ -139,7 +139,7 @@ func (r *quizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Q
 	qqQuery := `
 		SELECT id, quiz_id, COALESCE(question_type, 'mcq'), question_text, options, correct_option_index, 
 		       explanation, trap_warning, COALESCE(model_answer, ''), COALESCE(rubric, '[]'), COALESCE(max_marks, 1),
-		       difficulty, topic, created_at
+		       difficulty, topic, COALESCE(source_url, ''), created_at
 		FROM quiz_questions
 		WHERE quiz_id = $1
 		ORDER BY created_at ASC
@@ -158,7 +158,7 @@ func (r *quizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Q
 			&qq.ID, &qq.QuizID, &qq.QuestionType, &qq.QuestionText, &optJSON,
 			&qq.CorrectOptionIndex, &qq.Explanation, &qq.TrapWarning,
 			&qq.ModelAnswer, &rubricJSON, &qq.MaxMarks,
-			&qq.Difficulty, &qq.Topic, &qq.CreatedAt,
+			&qq.Difficulty, &qq.Topic, &qq.SourceURL, &qq.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -185,6 +185,9 @@ func (r *quizRepo) ListQuizzesByUser(ctx context.Context, userID string) ([]*mod
 	defer rows.Close()
 
 	quizzes := []*model.Quiz{}
+	quizIDs := make([]string, 0)
+	quizByID := make(map[string]*model.Quiz)
+
 	for rows.Next() {
 		q := &model.Quiz{Questions: []*model.QuizQuestion{}}
 		if err := rows.Scan(
@@ -195,39 +198,48 @@ func (r *quizRepo) ListQuizzesByUser(ctx context.Context, userID string) ([]*mod
 			return nil, err
 		}
 		quizzes = append(quizzes, q)
+		quizIDs = append(quizIDs, q.ID)
+		quizByID[q.ID] = q
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 
-	// Attach questions
-	for _, q := range quizzes {
-		qqQuery := `
-			SELECT id, quiz_id, COALESCE(question_type, 'mcq'), question_text, options, correct_option_index, 
-			       explanation, trap_warning, COALESCE(model_answer, ''), COALESCE(rubric, '[]'), COALESCE(max_marks, 1),
-			       difficulty, topic, created_at
-			FROM quiz_questions
-			WHERE quiz_id = $1
-			ORDER BY created_at ASC
-		`
-		qRows, qErr := r.db.Query(ctx, qqQuery, q.ID)
-		if qErr == nil {
-			for qRows.Next() {
-				qq := &model.QuizQuestion{}
-				var optJSON, rubricJSON []byte
-				if err := qRows.Scan(
-					&qq.ID, &qq.QuizID, &qq.QuestionType, &qq.QuestionText, &optJSON,
-					&qq.CorrectOptionIndex, &qq.Explanation, &qq.TrapWarning,
-					&qq.ModelAnswer, &rubricJSON, &qq.MaxMarks,
-					&qq.Difficulty, &qq.Topic, &qq.CreatedAt,
-				); err == nil {
-					_ = json.Unmarshal(optJSON, &qq.Options)
-					_ = json.Unmarshal(rubricJSON, &qq.Rubric)
-					q.Questions = append(q.Questions, qq)
+	if len(quizIDs) == 0 {
+		return quizzes, nil
+	}
+
+	// Single batch query to attach all questions (eliminates N+1 query latency/timeouts)
+	qqQuery := `
+		SELECT id, quiz_id, COALESCE(question_type, 'mcq'), question_text, options, correct_option_index, 
+		       explanation, trap_warning, COALESCE(model_answer, ''), COALESCE(rubric, '[]'), COALESCE(max_marks, 1),
+		       difficulty, topic, COALESCE(source_url, ''), created_at
+		FROM quiz_questions
+		WHERE quiz_id = ANY($1::uuid[])
+		ORDER BY created_at ASC
+	`
+	qRows, qErr := r.db.Query(ctx, qqQuery, quizIDs)
+	if qErr == nil {
+		defer qRows.Close()
+		for qRows.Next() {
+			qq := &model.QuizQuestion{}
+			var optJSON, rubricJSON []byte
+			if err := qRows.Scan(
+				&qq.ID, &qq.QuizID, &qq.QuestionType, &qq.QuestionText, &optJSON,
+				&qq.CorrectOptionIndex, &qq.Explanation, &qq.TrapWarning,
+				&qq.ModelAnswer, &rubricJSON, &qq.MaxMarks,
+				&qq.Difficulty, &qq.Topic, &qq.SourceURL, &qq.CreatedAt,
+			); err == nil {
+				_ = json.Unmarshal(optJSON, &qq.Options)
+				_ = json.Unmarshal(rubricJSON, &qq.Rubric)
+				if parent, ok := quizByID[qq.QuizID]; ok {
+					parent.Questions = append(parent.Questions, qq)
 				}
 			}
-			qRows.Close()
 		}
 	}
 
-	return quizzes, rows.Err()
+	return quizzes, nil
 }
 
 func (r *quizRepo) SaveAttempt(ctx context.Context, attempt *model.QuizAttempt) error {

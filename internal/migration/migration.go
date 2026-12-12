@@ -63,6 +63,10 @@ func EnsureSchemaColumns(pool *pgxpool.Pool) error {
 	queries := []string{
 		"CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\";",
 		"CREATE EXTENSION IF NOT EXISTS \"pgcrypto\";",
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_provider VARCHAR(30) NOT NULL DEFAULT 'local';`,
+		`ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub VARCHAR(255);`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL AND google_sub <> '';`,
+		`ALTER TABLE quiz_questions ADD COLUMN IF NOT EXISTS source_url TEXT NOT NULL DEFAULT '';`,
 		`CREATE TABLE IF NOT EXISTS chat_sessions (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
 			user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,

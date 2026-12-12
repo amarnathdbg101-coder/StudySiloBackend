@@ -26,8 +26,9 @@ type Config struct {
 	GeminiAPIKeys  []string
 	OpenAIAPIKeys  []string
 	ClaudeAPIKeys  []string
-	SerperAPIKey   string
-	SerperAPIKeys  []string
+	SerperAPIKey    string
+	SerperAPIKeys   []string
+	GoogleClientIDs []string
 }
 
 var (
@@ -132,8 +133,9 @@ func MustLoad() Config {
 			GeminiAPIKeys:  parseCommaList(getEnvFallback("GEMINI_API_KEYS", "GEMINI_API_KEY")),
 			OpenAIAPIKeys:  parseCommaList(getEnvFallback("OPENAI_API_KEYS", "OPENAI_API_KEY")),
 			ClaudeAPIKeys:  parseCommaList(getEnvFallback("CLAUDE_API_KEYS", "CLAUDE_API_KEY")),
-			SerperAPIKey:   strings.TrimSpace(os.Getenv("SERPER_API_KEY")),
-			SerperAPIKeys:  parseCommaList(getEnvFallback("SERPER_API_KEYS", "SERPER_API_KEY")),
+			SerperAPIKey:    strings.TrimSpace(os.Getenv("SERPER_API_KEY")),
+			SerperAPIKeys:   parseCommaList(getEnvFallback("SERPER_API_KEYS", "SERPER_API_KEY")),
+			GoogleClientIDs: parseCommaList(getEnvFallback("GOOGLE_CLIENT_IDS", "GOOGLE_CLIENT_ID")),
 		}
 	})
 

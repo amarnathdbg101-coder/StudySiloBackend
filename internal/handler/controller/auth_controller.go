@@ -68,6 +68,22 @@ func (c *AuthController) Login(w http.ResponseWriter, r *http.Request) {
 	reuse.Success(w, "Login successful", res)
 }
 
+func (c *AuthController) GoogleLogin(w http.ResponseWriter, r *http.Request) {
+	var input dto.GoogleLoginRequest
+	if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+		reuse.Error(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+
+	res, err := c.service.GoogleLogin(r.Context(), input)
+	if err != nil {
+		reuse.Error(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+
+	reuse.Success(w, "Google login successful", res)
+}
+
 func (c *AuthController) Me(w http.ResponseWriter, r *http.Request) {
 	claims := middleware.GetUserFromContext(r.Context())
 	if claims == nil {
