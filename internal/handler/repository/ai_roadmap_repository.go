@@ -45,15 +45,19 @@ func NewAIRoadmapRepo(db *pgxpool.Pool, logger *zap.Logger) AIRoadmapRepository 
 // Create - AI generated roadmap ko DB mein persist karo
 // schedule ko JSONB mein marshal karke store karta hai
 func (r *aiRoadmapRepo) Create(ctx context.Context, roadmap *model.AIRoadmap) error {
-	// schedule slice ko JSON bytes mein convert karo PostgreSQL JSONB ke liye
+	// schedule slice ko JSON string mein convert karo PostgreSQL JSONB ke liye
 	scheduleJSON, err := json.Marshal(roadmap.Schedule)
 	if err != nil {
 		return fmt.Errorf("failed to marshal schedule: %w", err)
 	}
+	scheduleStr := string(scheduleJSON)
+	if scheduleStr == "" || scheduleStr == "null" {
+		scheduleStr = "[]"
+	}
 
 	query := `
 		INSERT INTO ai_roadmaps (user_id, exam_name, overview, syllabus_topics, target_days, schedule, is_active, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, TRUE, NOW(), NOW())
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, TRUE, NOW(), NOW())
 		RETURNING id, created_at, updated_at
 	`
 
@@ -63,7 +67,7 @@ func (r *aiRoadmapRepo) Create(ctx context.Context, roadmap *model.AIRoadmap) er
 		roadmap.Overview,
 		roadmap.SyllabusTopics, // pgx TEXT[] ke liye directly pass karo
 		roadmap.TargetDays,
-		scheduleJSON,
+		scheduleStr,
 	).Scan(&roadmap.ID, &roadmap.CreatedAt, &roadmap.UpdatedAt)
 }
 
@@ -162,6 +166,10 @@ func (r *aiRoadmapRepo) Update(ctx context.Context, roadmap *model.AIRoadmap) er
 	if err != nil {
 		return fmt.Errorf("failed to marshal schedule: %w", err)
 	}
+	scheduleStr := string(scheduleJSON)
+	if scheduleStr == "" || scheduleStr == "null" {
+		scheduleStr = "[]"
+	}
 
 	query := `
 		UPDATE ai_roadmaps
@@ -170,7 +178,7 @@ func (r *aiRoadmapRepo) Update(ctx context.Context, roadmap *model.AIRoadmap) er
 			overview = $4,
 			syllabus_topics = $5,
 			target_days = $6,
-			schedule = $7,
+			schedule = $7::jsonb,
 			is_active = $8,
 			updated_at = NOW()
 		WHERE id = $1::uuid AND user_id = $2::uuid
@@ -184,7 +192,7 @@ func (r *aiRoadmapRepo) Update(ctx context.Context, roadmap *model.AIRoadmap) er
 		roadmap.Overview,
 		roadmap.SyllabusTopics,
 		roadmap.TargetDays,
-		scheduleJSON,
+		scheduleStr,
 		roadmap.IsActive,
 	).Scan(&roadmap.UpdatedAt)
 

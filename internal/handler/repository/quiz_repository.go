@@ -33,6 +33,14 @@ func NewQuizRepo(db *pgxpool.Pool, logger *zap.Logger) QuizRepository {
 	return &quizRepo{db: db, logger: logger}
 }
 
+func marshalJSONListStr(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) == 0 || string(b) == "null" {
+		return "[]"
+	}
+	return string(b)
+}
+
 func truncateStr(s string, maxLen int) string {
 	if len(s) <= maxLen {
 		return s
@@ -89,7 +97,7 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 	// 2. Insert Questions (Supporting both MCQ and Subjective with rubric, model answers, and source_url)
 	qQuery := `
 		INSERT INTO quiz_questions (quiz_id, question_type, question_text, options, correct_option_index, explanation, trap_warning, model_answer, rubric, max_marks, difficulty, topic, source_url, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, NOW())
 		RETURNING id, created_at
 	`
 	for _, q := range questions {
@@ -107,8 +115,8 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		}
 		qDiff := truncateStr(q.Difficulty, 50)
 		qTopic := truncateStr(q.Topic, 150)
-		optJSON, _ := json.Marshal(q.Options)
-		rubricJSON, _ := json.Marshal(q.Rubric)
+		optJSON := marshalJSONListStr(q.Options)
+		rubricJSON := marshalJSONListStr(q.Rubric)
 
 		_, _ = tx.Exec(ctx, "SAVEPOINT sp_question")
 		if err := tx.QueryRow(ctx, qQuery,
@@ -119,7 +127,7 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_question")
 			legacyQQuery := `
 				INSERT INTO quiz_questions (quiz_id, question_text, options, correct_option_index, explanation, trap_warning, difficulty, topic, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+				VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, NOW())
 				RETURNING id, created_at
 			`
 			if lErr := tx.QueryRow(ctx, legacyQQuery,
@@ -153,7 +161,7 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 
 	qQuery := `
 		INSERT INTO quiz_questions (quiz_id, question_type, question_text, options, correct_option_index, explanation, trap_warning, model_answer, rubric, max_marks, difficulty, topic, source_url, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9::jsonb, $10, $11, $12, $13, NOW())
 		RETURNING id, created_at
 	`
 	for _, q := range questions {
@@ -171,8 +179,8 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 		}
 		qDiff := truncateStr(q.Difficulty, 50)
 		qTopic := truncateStr(q.Topic, 150)
-		optJSON, _ := json.Marshal(q.Options)
-		rubricJSON, _ := json.Marshal(q.Rubric)
+		optJSON := marshalJSONListStr(q.Options)
+		rubricJSON := marshalJSONListStr(q.Rubric)
 
 		_, _ = tx.Exec(ctx, "SAVEPOINT sp_add_q")
 		if err := tx.QueryRow(ctx, qQuery,
@@ -183,7 +191,7 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_add_q")
 			legacyQQuery := `
 				INSERT INTO quiz_questions (quiz_id, question_text, options, correct_option_index, explanation, trap_warning, difficulty, topic, created_at)
-				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+				VALUES ($1, $2, $3::jsonb, $4, $5, $6, $7, $8, NOW())
 				RETURNING id, created_at
 			`
 			if lErr := tx.QueryRow(ctx, legacyQQuery,
@@ -335,10 +343,10 @@ func (r *quizRepo) ListQuizzesByUser(ctx context.Context, userID string) ([]*mod
 }
 
 func (r *quizRepo) SaveAttempt(ctx context.Context, attempt *model.QuizAttempt) error {
-	answersJSON, _ := json.Marshal(attempt.Answers)
+	answersJSON := marshalJSONListStr(attempt.Answers)
 	query := `
 		INSERT INTO quiz_attempts (quiz_id, user_id, score, total_score, percentage, answers, weak_areas_identified, time_taken_seconds, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, NOW())
 		RETURNING id, created_at
 	`
 	return r.db.QueryRow(ctx, query,
