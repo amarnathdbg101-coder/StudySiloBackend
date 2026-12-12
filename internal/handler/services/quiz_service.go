@@ -486,6 +486,7 @@ RULES:
 		}
 		if persistErr != nil {
 			zap.L().Error("Could not persist quiz to database after retry", zap.String("user_id", userID), zap.Error(persistErr))
+			return nil, fmt.Errorf("failed to save quiz to database: %w", persistErr)
 		} else {
 			quiz.ID = dbQuiz.ID
 			quiz.Persisted = true

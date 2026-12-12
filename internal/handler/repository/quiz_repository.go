@@ -33,6 +33,13 @@ func NewQuizRepo(db *pgxpool.Pool, logger *zap.Logger) QuizRepository {
 	return &quizRepo{db: db, logger: logger}
 }
 
+func truncateStr(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
 func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz, questions []*model.QuizQuestion) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -40,7 +47,7 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 	}
 	defer tx.Rollback(ctx)
 
-	testType := quiz.TestType
+	testType := truncateStr(quiz.TestType, 30)
 	if testType == "" {
 		testType = "mcq"
 	}
@@ -49,8 +56,12 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 	if totalQ <= 0 {
 		totalQ = len(questions)
 	}
+	quizTitle := truncateStr(quiz.Title, 250)
+	quizTopic := truncateStr(quiz.Topic, 200)
+	quizDiff := truncateStr(quiz.Difficulty, 50)
 
-	// 1. Insert Quiz with test_type & time_limit_minutes
+	// 1. Insert Quiz with SAVEPOINT so legacy fallback never hits PostgreSQL 25P02 aborted transaction
+	_, _ = tx.Exec(ctx, "SAVEPOINT sp_quiz")
 	quizQuery := `
 		INSERT INTO quizzes (user_id, course_id, note_id, title, topic, difficulty, test_type, total_questions, time_limit_minutes, created_at)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
@@ -58,9 +69,9 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 	`
 	if err := tx.QueryRow(ctx, quizQuery,
 		quiz.UserID, quiz.CourseID, quiz.NoteID,
-		quiz.Title, quiz.Topic, quiz.Difficulty, testType, totalQ, quiz.TimeLimitMinutes,
+		quizTitle, quizTopic, quizDiff, testType, totalQ, quiz.TimeLimitMinutes,
 	).Scan(&quiz.ID, &quiz.CreatedAt); err != nil {
-		// Fallback for legacy DB schema without time_limit_minutes / test_type column
+		_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_quiz")
 		legacyQuizQuery := `
 			INSERT INTO quizzes (user_id, course_id, note_id, title, topic, difficulty, total_questions, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
@@ -68,11 +79,12 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		`
 		if legacyErr := tx.QueryRow(ctx, legacyQuizQuery,
 			quiz.UserID, quiz.CourseID, quiz.NoteID,
-			quiz.Title, quiz.Topic, quiz.Difficulty, totalQ,
+			quizTitle, quizTopic, quizDiff, totalQ,
 		).Scan(&quiz.ID, &quiz.CreatedAt); legacyErr != nil {
-			return fmt.Errorf("failed to insert quiz: %w", err)
+			return fmt.Errorf("failed to insert quiz: %w (legacy fallback: %v)", err, legacyErr)
 		}
 	}
+	_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_quiz")
 
 	// 2. Insert Questions (Supporting both MCQ and Subjective with rubric, model answers, and source_url)
 	qQuery := `
@@ -82,6 +94,7 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 	`
 	for _, q := range questions {
 		q.QuizID = quiz.ID
+		q.QuestionType = truncateStr(q.QuestionType, 30)
 		if q.QuestionType == "" {
 			q.QuestionType = "mcq"
 		}
@@ -92,15 +105,18 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 				q.MaxMarks = 1
 			}
 		}
+		qDiff := truncateStr(q.Difficulty, 50)
+		qTopic := truncateStr(q.Topic, 150)
 		optJSON, _ := json.Marshal(q.Options)
 		rubricJSON, _ := json.Marshal(q.Rubric)
 
+		_, _ = tx.Exec(ctx, "SAVEPOINT sp_question")
 		if err := tx.QueryRow(ctx, qQuery,
 			quiz.ID, q.QuestionType, q.QuestionText, optJSON, q.CorrectOptionIndex,
 			q.Explanation, q.TrapWarning, q.ModelAnswer, rubricJSON, q.MaxMarks,
-			q.Difficulty, q.Topic, q.SourceURL,
+			qDiff, qTopic, q.SourceURL,
 		).Scan(&q.ID, &q.CreatedAt); err != nil {
-			// Fallback for legacy schema without source_url or subjective columns
+			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_question")
 			legacyQQuery := `
 				INSERT INTO quiz_questions (quiz_id, question_text, options, correct_option_index, explanation, trap_warning, difficulty, topic, created_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
@@ -108,11 +124,12 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 			`
 			if lErr := tx.QueryRow(ctx, legacyQQuery,
 				quiz.ID, q.QuestionText, optJSON, q.CorrectOptionIndex,
-				q.Explanation, q.TrapWarning, q.Difficulty, q.Topic,
+				q.Explanation, q.TrapWarning, qDiff, qTopic,
 			).Scan(&q.ID, &q.CreatedAt); lErr != nil {
-				return fmt.Errorf("failed to insert question: %w", err)
+				return fmt.Errorf("failed to insert question: %w (legacy fallback: %v)", err, lErr)
 			}
 		}
+		_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_question")
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -141,6 +158,7 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 	`
 	for _, q := range questions {
 		q.QuizID = quizID
+		q.QuestionType = truncateStr(q.QuestionType, 30)
 		if q.QuestionType == "" {
 			q.QuestionType = "mcq"
 		}
@@ -151,14 +169,18 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 				q.MaxMarks = 1
 			}
 		}
+		qDiff := truncateStr(q.Difficulty, 50)
+		qTopic := truncateStr(q.Topic, 150)
 		optJSON, _ := json.Marshal(q.Options)
 		rubricJSON, _ := json.Marshal(q.Rubric)
 
+		_, _ = tx.Exec(ctx, "SAVEPOINT sp_add_q")
 		if err := tx.QueryRow(ctx, qQuery,
 			quizID, q.QuestionType, q.QuestionText, optJSON, q.CorrectOptionIndex,
 			q.Explanation, q.TrapWarning, q.ModelAnswer, rubricJSON, q.MaxMarks,
-			q.Difficulty, q.Topic, q.SourceURL,
+			qDiff, qTopic, q.SourceURL,
 		).Scan(&q.ID, &q.CreatedAt); err != nil {
+			_, _ = tx.Exec(ctx, "ROLLBACK TO SAVEPOINT sp_add_q")
 			legacyQQuery := `
 				INSERT INTO quiz_questions (quiz_id, question_text, options, correct_option_index, explanation, trap_warning, difficulty, topic, created_at)
 				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
@@ -166,11 +188,12 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 			`
 			if lErr := tx.QueryRow(ctx, legacyQQuery,
 				quizID, q.QuestionText, optJSON, q.CorrectOptionIndex,
-				q.Explanation, q.TrapWarning, q.Difficulty, q.Topic,
+				q.Explanation, q.TrapWarning, qDiff, qTopic,
 			).Scan(&q.ID, &q.CreatedAt); lErr != nil {
-				return fmt.Errorf("failed to append question: %w", err)
+				return fmt.Errorf("failed to append question: %w (legacy fallback: %v)", err, lErr)
 			}
 		}
+		_, _ = tx.Exec(ctx, "RELEASE SAVEPOINT sp_add_q")
 	}
 
 	return tx.Commit(ctx)
