@@ -161,11 +161,13 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 		cacheKey = ""
 	}
 
+	provider, modelName := resolveProviderAndModel(req.Provider, req.Model)
+
 	if cacheKey != "" && s.doubtCacheRepo != nil {
 		cached, cErr := s.doubtCacheRepo.Get(ctx, cacheKey, req.Question, req.Mode, aiLanguage)
 		if cErr == nil && cached != nil && cached.SolutionMarkdown != "" {
 			if len(cached.ReferenceImages) == 0 && req.ImageBase64 == "" {
-				cached.ReferenceImages = s.resolveReferenceImages(ctx, req.Question)
+				cached.ReferenceImages = s.resolveReferenceImages(ctx, req.APIKey, provider, modelName, req.Question, history, cached.SolutionMarkdown)
 			}
 			if onChunk != nil {
 				onChunk(cached.SolutionMarkdown)
@@ -243,35 +245,11 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 		userQuery = fmt.Sprintf("%s\n\n[MANDATORY RESPONSE LANGUAGE: %s. Respond entirely in %s!]", userQuery, strings.ToUpper(aiLanguage), aiLanguage)
 	}
 
-	provider := req.Provider
-	if provider == "" {
-		provider = "google"
-	}
-	modelName := req.Model
-	if modelName == "" {
-		if strings.EqualFold(strings.TrimSpace(provider), "openai") {
-			modelName = "gpt-4o-mini"
-		} else {
-			modelName = "gemini-3.5-flash-lite"
-		}
-	}
-
 	var answerText string
 	var err error
 	var uploadedImageURL string
 	var r2UploadWg sync.WaitGroup
 	var refImages []dto.ReferenceImageDto
-	var imgSearchWg sync.WaitGroup
-
-	// ⚡ Go Concurrency: Resolve reference images (DB permanent cache -> L1 -> Serper) in parallel with AI text generation
-	// Zero latency penalty on text streaming; skips casual greetings and vision-upload turns.
-	if req.ImageBase64 == "" && ai.ShouldFetchReferenceImages(req.Question) {
-		imgSearchWg.Add(1)
-		go func(q string) {
-			defer imgSearchWg.Done()
-			refImages = s.resolveReferenceImages(ctx, q)
-		}(req.Question)
-	}
 
 	if req.ImageBase64 != "" {
 		// 1. If handwritten image is provided, run vision multimodal pipeline
@@ -308,13 +286,17 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	}
 	if err != nil {
 		r2UploadWg.Wait()
-		imgSearchWg.Wait()
 		return nil, fmt.Errorf("AI service error: %w", err)
 	}
 
-	// Ensure Cloudflare R2 upload and parallel image search complete before building response
+	// Ensure Cloudflare R2 upload completes before building response
 	r2UploadWg.Wait()
-	imgSearchWg.Wait()
+
+	// Resolve reference images AFTER AI response is generated so the AI itself
+	// determines the exact educational image search query from conversation history + answer.
+	if req.ImageBase64 == "" && strings.TrimSpace(answerText) != "" {
+		refImages = s.resolveReferenceImages(ctx, req.APIKey, provider, modelName, req.Question, history, answerText)
+	}
 
 	// Extract structured study sections only when the answer actually contains them.
 	coreConcept := extractSection(answerText, "Foundation")
@@ -431,12 +413,48 @@ func (s *aiTutorService) solveDoubt(ctx context.Context, userID string, req dto.
 	return resp, nil
 }
 
-func (s *aiTutorService) resolveReferenceImages(ctx context.Context, rawQuestion string) []dto.ReferenceImageDto {
-	if !ai.ShouldFetchReferenceImages(rawQuestion) {
+func resolveProviderAndModel(provider, modelName string) (string, string) {
+	if provider == "" {
+		provider = "google"
+	}
+	if modelName == "" {
+		if strings.EqualFold(strings.TrimSpace(provider), "openai") {
+			modelName = "gpt-4o-mini"
+		} else {
+			modelName = "gemini-3.5-flash-lite"
+		}
+	}
+	return provider, modelName
+}
+
+func (s *aiTutorService) resolveReferenceImages(
+	ctx context.Context,
+	apiKey, provider, modelName string,
+	rawQuestion string,
+	history []*model.ChatMessage,
+	answerText string,
+) []dto.ReferenceImageDto {
+	hasHistory := len(history) > 0
+	if !ai.ShouldFetchReferenceImagesWithContext(rawQuestion, hasHistory) {
 		return nil
 	}
-	concept := ExtractCanonicalConcept(rawQuestion)
-	imgQuery := ai.BuildImageSearchQuery(concept, rawQuestion)
+
+	serperKeys := utils.MustLoad().SerperAPIKeys
+	if s.imageCacheRepo == nil && len(serperKeys) == 0 {
+		return nil
+	}
+
+	imgQuery, err := s.generateAIImageSearchQuery(ctx, apiKey, provider, modelName, rawQuestion, history, answerText)
+	if err != nil {
+		// Only allow heuristic fallback for standalone questions (no history);
+		// never send raw follow-up prompts like "next concept" directly to Google.
+		if !hasHistory {
+			concept := ExtractCanonicalConcept(rawQuestion)
+			imgQuery = ai.SanitizeAIImageQuery(ai.BuildImageSearchQuery(concept, rawQuestion))
+		} else {
+			return nil
+		}
+	}
 	if imgQuery == "" {
 		return nil
 	}
@@ -451,7 +469,6 @@ func (s *aiTutorService) resolveReferenceImages(ctx context.Context, rawQuestion
 	}
 
 	// 2. Fallback to L1 RAM + Singleflight + Serper.dev Google Images (with multi-key rotation)
-	serperKeys := utils.MustLoad().SerperAPIKeys
 	if len(serperKeys) == 0 {
 		return nil
 	}
@@ -472,6 +489,74 @@ func (s *aiTutorService) resolveReferenceImages(ctx context.Context, rawQuestion
 	}
 
 	return dtos
+}
+
+// generateAIImageSearchQuery asks the AI to determine the exact, context-aware
+// Google Image search query from the student's question, conversation history,
+// and the tutor's generated explanation.
+func (s *aiTutorService) generateAIImageSearchQuery(
+	ctx context.Context,
+	apiKey, provider, modelName string,
+	question string,
+	history []*model.ChatMessage,
+	answerText string,
+) (string, error) {
+	if s.orchestrator == nil {
+		return "", fmt.Errorf("orchestrator not initialized")
+	}
+
+	const imageQuerySystemPrompt = `You are an educational visual-search query generator.
+Your ONLY task is to read the student's question, recent chat history, and the tutor's explanation, and output a single concise Google Image search query (2 to 6 words) for an educational diagram, chart, or reference image that illustrates the MAIN concept explained in the tutor's answer.
+
+Rules:
+- If the student asked a follow-up (e.g. "next concept", "aur batao", "explain more", "next topic", "example"), resolve the exact topic from the tutor's explanation and conversation history.
+- NEVER output meta-phrases like "next concept", "next topic", "explain more", "example", or "answer".
+- Prefer clear academic keywords plus "diagram", "architecture", "flowchart", or "structure" when helpful (e.g. "ER model DBMS diagram", "DBMS normalization 1NF 2NF 3NF diagram", "OSI model 7 layers diagram").
+- Output ONLY NONE if the turn is casual small-talk, pure arithmetic, code debugging, or does not benefit from any visual image.
+- Output ONLY the raw search query (no quotes, no markdown, no explanation).`
+
+	var sb strings.Builder
+	if len(history) > 0 {
+		start := 0
+		if len(history) > 4 {
+			start = len(history) - 4
+		}
+		sb.WriteString("Recent conversation:\n")
+		for _, msg := range history[start:] {
+			if msg == nil {
+				continue
+			}
+			content := strings.TrimSpace(msg.Content)
+			if len(content) > 220 {
+				content = content[:220] + "..."
+			}
+			sb.WriteString(fmt.Sprintf("%s: %s\n", msg.Role, content))
+		}
+		sb.WriteString("\n")
+	}
+
+	sb.WriteString("Student's current prompt: ")
+	sb.WriteString(strings.TrimSpace(question))
+	sb.WriteString("\n\n")
+
+	answerSnippet := strings.TrimSpace(answerText)
+	if len(answerSnippet) > 800 {
+		answerSnippet = answerSnippet[:800] + "..."
+	}
+	if answerSnippet != "" {
+		sb.WriteString("Tutor's explanation:\n")
+		sb.WriteString(answerSnippet)
+		sb.WriteString("\n")
+	}
+
+	queryCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+
+	raw, err := s.orchestrator.GenerateTextWithCustomKey(queryCtx, apiKey, provider, modelName, imageQuerySystemPrompt, sb.String())
+	if err != nil {
+		return "", err
+	}
+	return ai.SanitizeAIImageQuery(raw), nil
 }
 
 func modelToDtoReferenceImages(images []model.ReferenceImage) []dto.ReferenceImageDto {

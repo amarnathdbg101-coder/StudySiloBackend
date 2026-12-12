@@ -55,7 +55,7 @@ var (
 	imageSearchSF singleflight.Group
 )
 
-// blockedImageDomains filters out watermarked stock sites and low-value icon hosts.
+// blockedImageDomains filters out watermarked stock sites, login-walled redirects, and low-value icon hosts.
 var blockedImageDomains = []string{
 	"shutterstock.com",
 	"istockphoto.com",
@@ -66,6 +66,11 @@ var blockedImageDomains = []string{
 	"depositphotos.com",
 	"vecteezy.com",
 	"stock.adobe.com",
+	"lookaside.instagram.com",
+	"lookaside.fbsbx.com",
+	"chegg.com",
+	"coursehero.com",
+	"scribd.com",
 }
 
 // trustedEduDomains boosts educational & authoritative sources in Serper scoring.
@@ -173,6 +178,14 @@ func JaccardSimilarity(a, b []string) float64 {
 // ShouldFetchReferenceImages decides with zero-LLM-latency whether a chat question
 // benefits from an educational reference image row.
 func ShouldFetchReferenceImages(question string) bool {
+	return ShouldFetchReferenceImagesWithContext(question, false)
+}
+
+// ShouldFetchReferenceImagesWithContext decides whether a chat turn should be
+// evaluated for reference images. When hasHistory is true, follow-up phrases
+// like "next concept" or "explain more" are allowed through so the AI can
+// resolve the actual topic from conversation history and its response.
+func ShouldFetchReferenceImagesWithContext(question string, hasHistory bool) bool {
 	trimmed := strings.TrimSpace(question)
 	if len(trimmed) < 3 {
 		return false
@@ -192,15 +205,17 @@ func ShouldFetchReferenceImages(question string) bool {
 		}
 	}
 
-	// Skip vague follow-up prompts that have no standalone topic
-	vagueFollowUps := []string{
-		"explain more", "tell me more", "give example", "give an example",
-		"example do", "iska example do", "aur batao", "samjhao",
-		"in detail", "short me batao", "summarize", "summary",
-	}
-	for _, phrase := range vagueFollowUps {
-		if lower == phrase || lower == phrase+"?" {
-			return false
+	// Skip vague follow-up prompts only when there is no conversation history
+	if !hasHistory {
+		vagueFollowUps := []string{
+			"explain more", "tell me more", "give example", "give an example",
+			"example do", "iska example do", "aur batao", "samjhao",
+			"in detail", "short me batao", "summarize", "summary",
+		}
+		for _, phrase := range vagueFollowUps {
+			if lower == phrase || lower == phrase+"?" {
+				return false
+			}
 		}
 	}
 
@@ -298,6 +313,71 @@ func BuildImageSearchQuery(canonicalConcept, rawQuestion string) string {
 		return concept + " diagram"
 	}
 	return concept
+}
+
+// SanitizeAIImageQuery cleans an AI-generated Google Image search query and
+// rejects "NONE" or vague meta-phrases (like "next concept", "explain more")
+// so raw follow-up text never leaks into image search.
+func SanitizeAIImageQuery(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+
+	// Take only the first non-empty line
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			trimmed = line
+			break
+		}
+	}
+
+	// Strip common prefixes or markdown/quote wrappers
+	trimmed = strings.Trim(trimmed, "\"'`*._- ")
+	lowerPrefix := strings.ToLower(trimmed)
+	for _, p := range []string{"query:", "search query:", "image query:"} {
+		if strings.HasPrefix(lowerPrefix, p) {
+			trimmed = strings.TrimSpace(trimmed[len(p):])
+			trimmed = strings.Trim(trimmed, "\"'` ")
+			break
+		}
+	}
+	trimmed = strings.TrimRight(trimmed, ".!?,;:")
+	trimmed = strings.TrimSpace(trimmed)
+
+	if trimmed == "" {
+		return ""
+	}
+
+	lower := strings.ToLower(trimmed)
+	if lower == "none" || strings.HasPrefix(lower, "none ") || strings.HasPrefix(lower, "none(") ||
+		lower == "n/a" || lower == "na" || lower == "null" || lower == "no image" ||
+		lower == "general concept" {
+		return ""
+	}
+
+	// Reject vague meta-phrases that should never be sent to Google Images
+	blockedMeta := []string{
+		"next concept", "next topic", "previous concept", "previous topic",
+		"next", "next one", "explain more", "tell me more", "aur batao",
+		"give example", "example", "summary", "summarize", "samjhao",
+	}
+	for _, meta := range blockedMeta {
+		if lower == meta || lower == meta+" diagram" || lower == meta+" image" {
+			return ""
+		}
+	}
+
+	if len(trimmed) > 80 {
+		cut := strings.LastIndex(trimmed[:80], " ")
+		if cut > 20 {
+			trimmed = strings.TrimSpace(trimmed[:cut])
+		} else {
+			trimmed = strings.TrimSpace(trimmed[:80])
+		}
+	}
+	return trimmed
 }
 
 func getSerperRotator(keys []string) *KeyRotator {
@@ -583,7 +663,11 @@ func searchSerperImages(ctx context.Context, query, apiKey string, maxResults in
 }
 
 func isUsableImageURL(raw string) bool {
-	if raw == "" || !strings.HasPrefix(raw, "https://") {
+	if raw == "" || !strings.HasPrefix(strings.ToLower(raw), "https://") {
+		return false
+	}
+	parsed, err := url.ParseRequestURI(raw)
+	if err != nil || parsed.Host == "" {
 		return false
 	}
 	lower := strings.ToLower(raw)
@@ -594,8 +678,10 @@ func isUsableImageURL(raw string) bool {
 	if qIdx := strings.Index(pathOnly, "?"); qIdx != -1 {
 		pathOnly = pathOnly[:qIdx]
 	}
-	if strings.HasSuffix(pathOnly, ".svg") || strings.HasSuffix(pathOnly, ".pdf") {
-		return false
+	for _, badExt := range []string{".svg", ".pdf", ".ico", ".tiff", ".tif", ".eps", ".ai"} {
+		if strings.HasSuffix(pathOnly, badExt) {
+			return false
+		}
 	}
 	for _, domain := range blockedImageDomains {
 		if strings.Contains(lower, domain) {

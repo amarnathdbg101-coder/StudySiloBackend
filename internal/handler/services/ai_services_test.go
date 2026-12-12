@@ -841,4 +841,87 @@ func TestAITutorService_DoubtCacheStrictBypass(t *testing.T) {
 	}
 }
 
+type mockImageCacheRepo struct {
+	lastQueryHash string
+	lastKeywords  []string
+	images        []model.ReferenceImage
+}
+
+func (m *mockImageCacheRepo) Get(_ context.Context, queryHash string, keywords []string) ([]model.ReferenceImage, error) {
+	m.lastQueryHash = queryHash
+	m.lastKeywords = keywords
+	return m.images, nil
+}
+
+func (m *mockImageCacheRepo) Set(_ context.Context, _ string, _ string, _ []string, _ []model.ReferenceImage) error {
+	return nil
+}
+
+type sequentialAITutorGenerator struct {
+	responses []string
+	prompts   []string
+	idx       int
+}
+
+func (m *sequentialAITutorGenerator) GenerateTextWithCustomKey(_ context.Context, _, _, _, systemPrompt, userPrompt string) (string, error) {
+	m.prompts = append(m.prompts, systemPrompt+"\n---\n"+userPrompt)
+	if m.idx >= len(m.responses) {
+		return "", nil
+	}
+	resp := m.responses[m.idx]
+	m.idx++
+	return resp, nil
+}
+
+func (m *sequentialAITutorGenerator) GenerateVisionWithCustomKey(_ context.Context, _, _, _, _, _ string, _ []byte, _ string) (string, error) {
+	return "", nil
+}
+
+func TestAITutorService_FollowUpImageQueryUsesAIContext(t *testing.T) {
+	gen := &sequentialAITutorGenerator{
+		responses: []string{
+			"### Entity-Relationship (ER) Model in DBMS\nAn ER diagram shows entities, attributes, and relationships.",
+			"ER model DBMS diagram",
+		},
+	}
+	imgCache := &mockImageCacheRepo{
+		images: []model.ReferenceImage{
+			{
+				Title:    "ER Model Diagram",
+				ImageURL: "https://example.com/er-model.png",
+				Source:   "example.com",
+			},
+		},
+	}
+	tutor := NewAITutorService(gen, nil).WithImageCache(imgCache)
+
+	req := dto.DoubtRequest{
+		Question: "next concept batao",
+		Mode:     "academic",
+		ConversationHistory: []dto.ConversationTurn{
+			{Role: "user", Content: "DBMS kya hota hai?"},
+			{Role: "assistant", Content: "DBMS is a Database Management System used to store and manage data."},
+		},
+	}
+
+	resp, err := tutor.SolveDoubt(context.Background(), "", req)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(gen.prompts) != 2 {
+		t.Fatalf("expected 2 AI calls (1 tutor answer + 1 AI image query), got %d", len(gen.prompts))
+	}
+	if !strings.Contains(gen.prompts[1], "DBMS kya hota hai?") || !strings.Contains(gen.prompts[1], "Entity-Relationship (ER) Model") {
+		t.Errorf("expected image query prompt to include history and tutor answer, got %q", gen.prompts[1])
+	}
+
+	_, expectedHash, _ := ai.NormalizeImageQuery("ER model DBMS diagram")
+	if imgCache.lastQueryHash != expectedHash {
+		t.Errorf("expected image cache lookup for AI-resolved query hash %q, got %q (keywords=%v)", expectedHash, imgCache.lastQueryHash, imgCache.lastKeywords)
+	}
+	if len(resp.ReferenceImages) != 1 || resp.ReferenceImages[0].Title != "ER Model Diagram" {
+		t.Errorf("expected ER Model Diagram reference image, got %+v", resp.ReferenceImages)
+	}
+}
+
 
