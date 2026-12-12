@@ -12,8 +12,10 @@ import (
 const numRateLimitShards = 64
 
 type clientRecord struct {
-	count     int
-	windowEnd time.Time
+	count       int
+	windowEnd   time.Time
+	strikes     int
+	bannedUntil time.Time
 }
 
 type rateLimitShard struct {
@@ -136,10 +138,20 @@ func (l *IPRateLimiter) CheckAndAllow(ip string) (allowed bool, remaining int, r
 	now := time.Now()
 	rec, exists := shard.records[ip]
 
+	// Enforce 15-minute cooldown if an abuser repeatedly triggers rate limits
+	if exists && !rec.bannedUntil.IsZero() && now.Before(rec.bannedUntil) {
+		return false, 0, int64(time.Until(rec.bannedUntil).Seconds()) + 1
+	}
+
 	if !exists || now.After(rec.windowEnd) {
+		strikes := 0
+		if exists && now.Before(rec.windowEnd.Add(10*time.Minute)) && rec.bannedUntil.IsZero() {
+			strikes = rec.strikes
+		}
 		rec = &clientRecord{
 			count:     1,
 			windowEnd: now.Add(l.window),
+			strikes:   strikes,
 		}
 		shard.records[ip] = rec
 		remaining = l.limit - 1
@@ -159,6 +171,12 @@ func (l *IPRateLimiter) CheckAndAllow(ip string) (allowed bool, remaining int, r
 		rec.count++
 		remaining = l.limit - rec.count
 		return true, remaining, resetInSec
+	}
+
+	rec.strikes++
+	if rec.strikes >= 3 {
+		rec.bannedUntil = now.Add(15 * time.Minute)
+		return false, 0, int64((15 * time.Minute).Seconds())
 	}
 
 	remaining = 0
@@ -239,4 +257,87 @@ var (
 
 	// GlobalRateLimiter protects the API from aggressive scraping or DoS (120 requests per minute)
 	GlobalRateLimiter = NewIPRateLimiter(120, 1*time.Minute)
+
+	// AI-specific burst & daily quota limiters to protect Gemini/OpenAI/Serper token budgets
+	aiUserMinuteLimiter  = NewIPRateLimiter(25, 1*time.Minute)
+	aiUserDailyLimiter   = NewIPRateLimiter(250, 24*time.Hour)
+	aiGuestMinuteLimiter = NewIPRateLimiter(8, 1*time.Minute)
+	aiGuestDailyLimiter  = NewIPRateLimiter(30, 24*time.Hour)
 )
+
+// AIProtectionMiddleware enforces strict per-user / per-IP burst and daily quotas
+// on expensive AI generation endpoints. Requests carrying a user-supplied custom
+// API key header bypass the server's daily key quota while still enforcing burst protection.
+func AIProtectionMiddleware(trustedProxies ...string) func(http.Handler) http.Handler {
+	ipExtractor := NewIPRateLimiter(1, time.Minute, trustedProxies...)
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hasCustomKey := strings.TrimSpace(r.Header.Get("X-Gemini-API-Key")) != "" ||
+				strings.TrimSpace(r.Header.Get("X-Google-API-Key")) != "" ||
+				strings.TrimSpace(r.Header.Get("X-OpenAI-API-Key")) != "" ||
+				strings.TrimSpace(r.Header.Get("X-API-Key")) != ""
+
+			claims := GetUserFromContext(r.Context())
+			if claims != nil && claims.UserID != "" {
+				key := "user:" + claims.UserID
+				allowed, remaining, resetInSec := aiUserMinuteLimiter.CheckAndAllow(key)
+				w.Header().Set("X-AI-RateLimit-Remaining", strconv.Itoa(remaining))
+				if !allowed {
+					w.Header().Set("Retry-After", strconv.FormatInt(resetInSec, 10))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"success":false,"error":"Too many AI requests. Please wait a few seconds before trying again."}`))
+					return
+				}
+				if !hasCustomKey {
+					dailyAllowed, dailyRem, dailyReset := aiUserDailyLimiter.CheckAndAllow(key)
+					w.Header().Set("X-AI-Daily-Remaining", strconv.Itoa(dailyRem))
+					if !dailyAllowed {
+						w.Header().Set("Retry-After", strconv.FormatInt(dailyReset, 10))
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(`{"success":false,"error":"Daily AI quota reached. Add your own API key in Settings or try again tomorrow."}`))
+						return
+					}
+				}
+			} else {
+				ip := ipExtractor.clientIP(r)
+				key := "guest:" + ip
+				allowed, remaining, resetInSec := aiGuestMinuteLimiter.CheckAndAllow(key)
+				w.Header().Set("X-AI-RateLimit-Remaining", strconv.Itoa(remaining))
+				if !allowed {
+					w.Header().Set("Retry-After", strconv.FormatInt(resetInSec, 10))
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusTooManyRequests)
+					_, _ = w.Write([]byte(`{"success":false,"error":"Too many guest AI requests. Please sign in or wait a moment."}`))
+					return
+				}
+				if !hasCustomKey {
+					dailyAllowed, dailyRem, dailyReset := aiGuestDailyLimiter.CheckAndAllow(key)
+					w.Header().Set("X-AI-Daily-Remaining", strconv.Itoa(dailyRem))
+					if !dailyAllowed {
+						w.Header().Set("Retry-After", strconv.FormatInt(dailyReset, 10))
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusTooManyRequests)
+						_, _ = w.Write([]byte(`{"success":false,"error":"Guest daily AI limit reached. Please sign in to continue."}`))
+						return
+					}
+				}
+			}
+
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// MaxBodySizeMiddleware caps request body size to protect against oversized payload DoS & token flooding.
+func MaxBodySizeMiddleware(maxBytes int64) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Body != nil && maxBytes > 0 {
+				r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}

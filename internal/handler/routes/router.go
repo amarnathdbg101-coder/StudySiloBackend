@@ -34,12 +34,15 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	r.Use(chimiddleware.Compress(5, "application/json", "text/html", "text/plain", "application/javascript", "text/css"))
 	r.Use(middleware.ResponseTimeHeader)
 	r.Use(middleware.SecurityHeaders)
+	r.Use(middleware.AntiSpamMiddleware)
 	r.Use(middleware.ZapLogger(logger))
 	r.Use(middleware.IdempotencyMiddleware(10 * time.Minute))
 	r.Use(middleware.CORS)
 	r.Use(middleware.AILanguage)
 	limiter := middleware.NewIPRateLimiter(100, time.Minute, cfg.TrustedProxies...)
 	r.Use(limiter.Middleware())
+	r.Use(middleware.MaxBodySizeMiddleware(10 * 1024 * 1024)) // 10MB max request body across API
+	aiGuard := middleware.AIProtectionMiddleware(cfg.TrustedProxies...)
 
 	// 0. Root Ping Endpoint for Uptime Monitors (UptimeRobot / Cron-Job) & Service Info
 	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
@@ -124,17 +127,17 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 			// Public / Guest & Authenticated AI Learning Routes (Optional Auth)
 			r.Group(func(r chi.Router) {
 				r.Use(middleware.OptionalJWTAuth(cfg.JwtSecret))
-				r.Post("/doubt", aiCtrl.SolveDoubt)
-				r.Post("/doubt/stream", aiCtrl.SolveDoubtStream)
+				r.With(aiGuard).Post("/doubt", aiCtrl.SolveDoubt)
+				r.With(aiGuard).Post("/doubt/stream", aiCtrl.SolveDoubtStream)
 				r.Get("/history", aiCtrl.GetChatHistory)
 				r.Get("/sessions", aiCtrl.ListChatSessions)
 				r.Get("/sessions/{id}", aiCtrl.GetChatSessionMessages)
-				r.Post("/diagram", aiCtrl.GenerateDiagram)
-				r.Post("/diagram/expand-node", aiCtrl.ExpandMindMapNode)
-				r.Post("/diagram/generate-quiz", aiCtrl.GenerateQuizFromMindMap)
-				r.Post("/diagram/generate-flashcards", aiCtrl.GenerateFlashcardsFromMindMap)
+				r.With(aiGuard).Post("/diagram", aiCtrl.GenerateDiagram)
+				r.With(aiGuard).Post("/diagram/expand-node", aiCtrl.ExpandMindMapNode)
+				r.With(aiGuard).Post("/diagram/generate-quiz", aiCtrl.GenerateQuizFromMindMap)
+				r.With(aiGuard).Post("/diagram/generate-flashcards", aiCtrl.GenerateFlashcardsFromMindMap)
 				r.Post("/flashcards/review", aiCtrl.ReviewFlashcard)
-				r.Post("/flashcards/generate", aiCtrl.GenerateFlashcardDeck)
+				r.With(aiGuard).Post("/flashcards/generate", aiCtrl.GenerateFlashcardDeck)
 			})
 
 			// Strictly Protected AI endpoints (Requires JWT)
@@ -144,7 +147,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 				r.Delete("/sessions/{id}/messages/{messageID}", aiCtrl.DeleteChatTurn)
 				r.Patch("/sessions/{id}", aiCtrl.UpdateChatSession)
 				r.Delete("/sessions/{id}", aiCtrl.DeleteChatSession)
-				r.Post("/analyze-notes", aiCtrl.AnalyzeNotes)
+				r.With(aiGuard).Post("/analyze-notes", aiCtrl.AnalyzeNotes)
 
 				// Mind Maps Persistence & CRUD (Obsidian/Heptabase Canvas)
 				r.Post("/mindmaps", aiCtrl.SaveMindMap)
@@ -166,7 +169,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 
 		// Standalone Flashcards Route for Direct Access
 		r.Route("/flashcards", func(r chi.Router) {
-			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Post("/generate", aiCtrl.GenerateFlashcardDeck)
+			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret), aiGuard).Post("/generate", aiCtrl.GenerateFlashcardDeck)
 			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Post("/review", aiCtrl.ReviewFlashcard)
 			r.Group(func(r chi.Router) {
 				r.Use(middleware.JWTAuth(cfg.JwtSecret))
@@ -183,8 +186,8 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 		r.Route("/quizzes", func(r chi.Router) {
 			r.Use(middleware.OptionalJWTAuth(cfg.JwtSecret))
 			r.Get("/", quizCtrl.ListQuizzes)
-			r.Post("/generate", quizCtrl.GenerateQuiz)
-			r.Post("/generate/stream", quizCtrl.GenerateQuizStream)
+			r.With(aiGuard).Post("/generate", quizCtrl.GenerateQuiz)
+			r.With(aiGuard).Post("/generate/stream", quizCtrl.GenerateQuizStream)
 			r.Get("/attempts", quizCtrl.ListAttempts)
 			r.Get("/{id}", quizCtrl.GetQuiz)
 			r.Delete("/{id}", quizCtrl.DeleteQuiz)
@@ -197,7 +200,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Get("/", cognitiveCtrl.GetProfile)
 			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Get("/smart-context", cognitiveCtrl.GetSmartContext)
 			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Put("/", cognitiveCtrl.UpdateGoals)
-			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Post("/diagnose", cognitiveCtrl.Diagnose)
+			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret), aiGuard).Post("/diagnose", cognitiveCtrl.Diagnose)
 
 			// Authenticated Topic Mastery & Action Drills
 			r.Group(func(r chi.Router) {
@@ -211,7 +214,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 
 		// Study Planner & Spaced Repetition Task Roadmap
 		r.Route("/study-plans", func(r chi.Router) {
-			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret)).Post("/generate", studyPlanCtrl.GenerateAIPlan)
+			r.With(middleware.OptionalJWTAuth(cfg.JwtSecret), aiGuard).Post("/generate", studyPlanCtrl.GenerateAIPlan)
 			r.Group(func(r chi.Router) {
 				r.Use(middleware.JWTAuth(cfg.JwtSecret))
 				r.Get("/", studyPlanCtrl.List)

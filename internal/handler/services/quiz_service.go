@@ -704,12 +704,13 @@ func (s *quizService) generateQuizBatch(
 	ctx context.Context,
 	apiKey, provider, modelName, systemPrompt, userPrompt, topic, difficulty string,
 ) []*model.QuizQuestion {
+	batchCtx := ai.WithMaxOutputTokens(ctx, 2800)
 	var aiText string
 	var err error
 	if apiKey != "" {
-		aiText, err = s.orchestrator.GenerateTextWithCustomKey(ctx, apiKey, provider, modelName, systemPrompt, userPrompt)
+		aiText, err = s.orchestrator.GenerateTextWithCustomKey(batchCtx, apiKey, provider, modelName, systemPrompt, userPrompt)
 	} else {
-		aiText, err = s.orchestrator.GenerateTextWithModel(ctx, provider, modelName, systemPrompt, userPrompt)
+		aiText, err = s.orchestrator.GenerateTextWithModel(batchCtx, provider, modelName, systemPrompt, userPrompt)
 	}
 	if err != nil {
 		zap.L().Warn("Quiz AI batch generation failed",

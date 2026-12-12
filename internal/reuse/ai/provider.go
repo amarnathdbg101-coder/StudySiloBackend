@@ -14,6 +14,26 @@ import (
 	"time"
 )
 
+type maxOutputTokensKey struct{}
+
+// WithMaxOutputTokens sets a per-call output token cap in context to prevent runaway token usage.
+func WithMaxOutputTokens(ctx context.Context, maxTokens int) context.Context {
+	if maxTokens <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, maxOutputTokensKey{}, maxTokens)
+}
+
+// MaxOutputTokensFromContext returns the context-scoped maxOutputTokens or fallbackDefault if unset.
+func MaxOutputTokensFromContext(ctx context.Context, fallbackDefault int) int {
+	if ctx != nil {
+		if v, ok := ctx.Value(maxOutputTokensKey{}).(int); ok && v > 0 {
+			return v
+		}
+	}
+	return fallbackDefault
+}
+
 // AIProvider defines the standard interface for AI model integrations.
 type AIProvider interface {
 	Name() string
@@ -143,7 +163,7 @@ func (g *GeminiProvider) generateTextStream(ctx context.Context, systemPrompt, u
 			"generationConfig": map[string]interface{}{
 				"temperature":     0.25,
 				"topP":            0.95,
-				"maxOutputTokens": 16384,
+				"maxOutputTokens": MaxOutputTokensFromContext(ctx, 16384),
 			},
 		}
 		raw, err := json.Marshal(reqBody)
@@ -324,7 +344,7 @@ func (g *GeminiProvider) generateText(ctx context.Context, systemPrompt, userPro
 			"generationConfig": map[string]interface{}{
 				"temperature":     0.25,
 				"topP":            0.95,
-				"maxOutputTokens": 16384,
+				"maxOutputTokens": MaxOutputTokensFromContext(ctx, 16384),
 			},
 		}
 
@@ -385,7 +405,7 @@ func (g *GeminiProvider) generateText(ctx context.Context, systemPrompt, userPro
 				"generationConfig": map[string]interface{}{
 					"temperature":     0.35,
 					"topP":            0.95,
-					"maxOutputTokens": 16384,
+					"maxOutputTokens": MaxOutputTokensFromContext(ctx, 16384),
 				},
 			}
 			fbRaw, _ := json.Marshal(fallbackBody)
@@ -488,7 +508,7 @@ func (g *GeminiProvider) generateVision(ctx context.Context, systemPrompt, userP
 			"generationConfig": map[string]interface{}{
 				"temperature":     0.25,
 				"topP":            0.95,
-				"maxOutputTokens": 16384,
+				"maxOutputTokens": MaxOutputTokensFromContext(ctx, 16384),
 			},
 		}
 
@@ -600,7 +620,7 @@ func (g *GeminiProvider) generateTextJSON(ctx context.Context, systemPrompt, use
 			"generationConfig": map[string]interface{}{
 				"temperature":        0.2,
 				"topP":               0.95,
-				"maxOutputTokens":    16384,
+				"maxOutputTokens":    MaxOutputTokensFromContext(ctx, 16384),
 				"response_mime_type": "application/json",
 			},
 		}
@@ -741,7 +761,7 @@ func (o *OpenAIProvider) generateText(ctx context.Context, systemPrompt, userPro
 			{"role": "system", "content": systemPrompt},
 			{"role": "user", "content": userPrompt},
 		},
-		"max_tokens": 16384,
+		"max_tokens": MaxOutputTokensFromContext(ctx, 16384),
 	}
 
 	raw, _ := json.Marshal(reqBody)
@@ -822,7 +842,7 @@ func (o *OpenAIProvider) GenerateVision(ctx context.Context, systemPrompt, userP
 				},
 			},
 		},
-		"max_tokens": 16384,
+		"max_tokens": MaxOutputTokensFromContext(ctx, 16384),
 	}
 
 	raw, _ := json.Marshal(reqBody)
