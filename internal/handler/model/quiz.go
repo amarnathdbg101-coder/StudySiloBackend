@@ -13,9 +13,10 @@ type Quiz struct {
 	Title          string          `json:"title" db:"title"`
 	Topic          string          `json:"topic" db:"topic"`
 	Difficulty     string          `json:"difficulty" db:"difficulty"`
-	TestType       string          `json:"test_type" db:"test_type"` // "mcq" | "subjective" | "mixed"
-	TotalQuestions int             `json:"total_questions" db:"total_questions"`
-	CreatedAt      time.Time       `json:"created_at" db:"created_at"`
+	TestType         string          `json:"test_type" db:"test_type"` // "mcq" | "subjective" | "mixed"
+	TotalQuestions   int             `json:"total_questions" db:"total_questions"`
+	TimeLimitMinutes int             `json:"time_limit_minutes" db:"time_limit_minutes"` // 0 = self-paced / untimed
+	CreatedAt        time.Time       `json:"created_at" db:"created_at"`
 	Questions      []*QuizQuestion `json:"questions"`
 	Persisted      bool            `json:"-" db:"-"`
 }

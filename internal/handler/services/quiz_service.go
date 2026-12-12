@@ -460,23 +460,24 @@ RULES:
 	}
 
 	quiz := &model.Quiz{
-		ID:             quizID,
-		UserID:         userID,
-		CourseID:       req.CourseID,
-		NoteID:         req.NoteID,
-		Title:          fmt.Sprintf("%s: %s", titlePrefix, req.Topic),
-		Topic:          req.Topic,
-		Difficulty:     difficulty,
-		TestType:       testType,
-		TotalQuestions: qCount,
-		CreatedAt:      time.Now(),
-		Questions:      questions,
+		ID:               quizID,
+		UserID:           userID,
+		CourseID:         req.CourseID,
+		NoteID:           req.NoteID,
+		Title:            fmt.Sprintf("%s: %s", titlePrefix, req.Topic),
+		Topic:            req.Topic,
+		Difficulty:       difficulty,
+		TestType:         testType,
+		TotalQuestions:   qCount,
+		TimeLimitMinutes: req.TimeLimitMinutes,
+		CreatedAt:        time.Now(),
+		Questions:        questions,
 	}
 
 	// Always save in-memory so guest users or DB hiccups never fail quiz retrieval and grading
 	s.saveInMemoryQuiz(quiz)
 
-	// Persist to database if user is authenticated (non-guest)
+	// Permanently persist to PostgreSQL if user is authenticated (non-guest), with 1 retry on transient DB error
 	isPersisted := false
 	if userID != "" && userID != "guest-user" && s.quizRepo != nil {
 		dbQuiz := *quiz
@@ -486,8 +487,13 @@ RULES:
 		if req.NoteID != nil && !isValidUUID(*req.NoteID) {
 			dbQuiz.NoteID = nil
 		}
-		if err := s.quizRepo.CreateQuizWithQuestions(ctx, &dbQuiz, questions); err != nil {
-			zap.L().Warn("Could not persist quiz to database (FK constraint or guest session), using in-memory session", zap.Error(err))
+		persistErr := s.quizRepo.CreateQuizWithQuestions(ctx, &dbQuiz, questions)
+		if persistErr != nil {
+			time.Sleep(300 * time.Millisecond)
+			persistErr = s.quizRepo.CreateQuizWithQuestions(ctx, &dbQuiz, questions)
+		}
+		if persistErr != nil {
+			zap.L().Error("Could not persist quiz to database after retry", zap.String("user_id", userID), zap.Error(persistErr))
 		} else {
 			quiz.ID = dbQuiz.ID
 			quiz.Persisted = true
@@ -514,16 +520,24 @@ RULES:
 func buildExamPresetDirective(examPreset string) string {
 	lower := strings.ToLower(strings.TrimSpace(examPreset))
 	switch {
+	case strings.Contains(lower, "neet"):
+		return "EXAM CALIBRATION (NEET): Focus on NCERT line-by-line precision, Biology terminology/diagrams, Chemistry reactions/exceptions, Physics formula application with exact SI units, and Assertion-Reason traps matching NTA NEET standards."
+	case strings.Contains(lower, "jee"):
+		return "EXAM CALIBRATION (JEE Main / Advanced): Emphasize multi-concept numerical problem solving, derivations, dimensional analysis, limiting cases, and tricky option distractors matching NTA JEE standards."
+	case strings.Contains(lower, "ssc je") || strings.Contains(lower, "rrb je") || strings.Contains(lower, "je"):
+		return "EXAM CALIBRATION (SSC JE / RRB JE): Focus on core Engineering (Civil/Mechanical/Electrical) diploma/degree concepts, standard IS codes/formulas, practical machine/circuit/material rules, and quick-calculation competitive PYQs."
+	case strings.Contains(lower, "ctet") || strings.Contains(lower, "b.ed") || strings.Contains(lower, "teaching"):
+		return "EXAM CALIBRATION (CTET / B.Ed / Teaching): Focus on Child Development & Pedagogy (CDP), Piaget/Vygotsky/Kohlberg theories, NEP 2020 & NCF frameworks, inclusive education, classroom scenarios, and subject pedagogy."
+	case strings.Contains(lower, "ssc") || strings.Contains(lower, "banking") || strings.Contains(lower, "railway") || strings.Contains(lower, "competition"):
+		return "EXAM CALIBRATION (Competitive Exams - SSC/Banking/Railway): Emphasize high-yield Quantitative Aptitude shortcuts, Logical Reasoning patterns, General Awareness/GS facts, and time-saving exam tricks."
 	case strings.Contains(lower, "gate"):
 		return "EXAM CALIBRATION (GATE / Tech): Focus on analytical problem-solving, numerical calculations, code/algorithm trace, boundary conditions, and tricky conceptual distractors matching official GATE standards."
 	case strings.Contains(lower, "upsc"):
-		return "EXAM CALIBRATION (UPSC / GS): Frame multi-statement analytical questions ('Consider the following statements...'), policy/conceptual nuances, and classic elimination traps matching UPSC Prelims/Mains standards."
-	case strings.Contains(lower, "jee") || strings.Contains(lower, "neet"):
-		return "EXAM CALIBRATION (JEE / NEET): Emphasize multi-concept application, exact SI units, formula derivations, assertion-reason logic, and common sign/unit traps."
+		return "EXAM CALIBRATION (UPSC / State PCS): Frame multi-statement analytical questions ('Consider the following statements...'), policy/conceptual nuances, and classic elimination traps matching UPSC Prelims/Mains standards."
 	case strings.Contains(lower, "coding") || strings.Contains(lower, "interview"):
 		return "EXAM CALIBRATION (Coding / Tech Interviews): Focus on time/space complexity, dry-run output prediction, corner cases (empty/null/overflow), and practical engineering trade-offs."
 	default:
-		return "EXAM CALIBRATION (University / Academic): Balance clear foundational understanding with conceptual reasoning, accurate terminology, and common student misconceptions."
+		return "EXAM CALIBRATION (University / Semester): Balance clear foundational understanding with conceptual reasoning, accurate terminology, and common student misconceptions."
 	}
 }
 
@@ -592,7 +606,7 @@ func (s *quizService) fillRemainingQuestionsInBackground(
 	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 
-	const chunkSize = 5
+	const chunkSize = 2
 	remaining := totalTarget - alreadyCount
 	if remaining <= 0 {
 		return
@@ -615,7 +629,7 @@ func (s *quizService) fillRemainingQuestionsInBackground(
 	}
 
 	currentTotal := alreadyCount
-	sem := make(chan struct{}, 3)
+	sem := make(chan struct{}, 4)
 	var wg sync.WaitGroup
 
 	appendAndPersist := func(batch []*model.QuizQuestion) {
@@ -626,7 +640,10 @@ func (s *quizService) fillRemainingQuestionsInBackground(
 
 		if isPersisted && s.quizRepo != nil {
 			if err := s.quizRepo.AddQuestionsToQuiz(bgCtx, quizID, batch); err != nil {
-				zap.L().Warn("Background quiz append to DB failed", zap.String("quiz_id", quizID), zap.Error(err))
+				time.Sleep(400 * time.Millisecond)
+				if retryErr := s.quizRepo.AddQuestionsToQuiz(bgCtx, quizID, batch); retryErr != nil {
+					zap.L().Error("Background quiz append to DB failed after retry", zap.String("quiz_id", quizID), zap.Error(retryErr))
+				}
 			}
 		}
 		if memQ := s.getInMemoryQuiz(quizID); memQ != nil {

@@ -49,17 +49,17 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		totalQ = len(questions)
 	}
 
-	// 1. Insert Quiz with test_type
+	// 1. Insert Quiz with test_type & time_limit_minutes
 	quizQuery := `
-		INSERT INTO quizzes (user_id, course_id, note_id, title, topic, difficulty, test_type, total_questions, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+		INSERT INTO quizzes (user_id, course_id, note_id, title, topic, difficulty, test_type, total_questions, time_limit_minutes, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW())
 		RETURNING id, created_at
 	`
 	if err := tx.QueryRow(ctx, quizQuery,
 		quiz.UserID, quiz.CourseID, quiz.NoteID,
-		quiz.Title, quiz.Topic, quiz.Difficulty, testType, totalQ,
+		quiz.Title, quiz.Topic, quiz.Difficulty, testType, totalQ, quiz.TimeLimitMinutes,
 	).Scan(&quiz.ID, &quiz.CreatedAt); err != nil {
-		// Fallback for legacy DB schema without test_type column
+		// Fallback for legacy DB schema without time_limit_minutes / test_type column
 		legacyQuizQuery := `
 			INSERT INTO quizzes (user_id, course_id, note_id, title, topic, difficulty, total_questions, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
@@ -177,14 +177,14 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 
 func (r *quizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error) {
 	query := `
-		SELECT id, user_id, course_id, note_id, title, topic, difficulty, COALESCE(test_type, 'mcq'), total_questions, created_at
+		SELECT id, user_id, course_id, note_id, title, topic, difficulty, COALESCE(test_type, 'mcq'), total_questions, COALESCE(time_limit_minutes, 0), created_at
 		FROM quizzes
 		WHERE id = $1 AND user_id = $2
 	`
 	q := &model.Quiz{}
 	err := r.db.QueryRow(ctx, query, id, userID).Scan(
 		&q.ID, &q.UserID, &q.CourseID, &q.NoteID,
-		&q.Title, &q.Topic, &q.Difficulty, &q.TestType, &q.TotalQuestions,
+		&q.Title, &q.Topic, &q.Difficulty, &q.TestType, &q.TotalQuestions, &q.TimeLimitMinutes,
 		&q.CreatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -232,7 +232,7 @@ func (r *quizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Q
 
 func (r *quizRepo) ListQuizzesByUser(ctx context.Context, userID string) ([]*model.Quiz, error) {
 	query := `
-		SELECT id, user_id, course_id, note_id, title, topic, difficulty, COALESCE(test_type, 'mcq'), total_questions, created_at
+		SELECT id, user_id, course_id, note_id, title, topic, difficulty, COALESCE(test_type, 'mcq'), total_questions, COALESCE(time_limit_minutes, 0), created_at
 		FROM quizzes
 		WHERE user_id = $1
 		ORDER BY created_at DESC
@@ -251,7 +251,7 @@ func (r *quizRepo) ListQuizzesByUser(ctx context.Context, userID string) ([]*mod
 		q := &model.Quiz{Questions: []*model.QuizQuestion{}}
 		if err := rows.Scan(
 			&q.ID, &q.UserID, &q.CourseID, &q.NoteID,
-			&q.Title, &q.Topic, &q.Difficulty, &q.TestType, &q.TotalQuestions,
+			&q.Title, &q.Topic, &q.Difficulty, &q.TestType, &q.TotalQuestions, &q.TimeLimitMinutes,
 			&q.CreatedAt,
 		); err != nil {
 			return nil, err

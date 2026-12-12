@@ -10,8 +10,9 @@ type GenerateQuizRequest struct {
 	NoteID        *string `json:"note_id" validate:"omitempty"`
 	Difficulty    string  `json:"difficulty" validate:"omitempty,oneof=easy medium hard adaptive"`
 	TestType      string  `json:"test_type" validate:"omitempty,oneof=mcq true_false assertion_reason subjective mixed"` // "mcq" | "true_false" | "assertion_reason" | "subjective" | "mixed"
-	QuestionCount int     `json:"question_count" validate:"omitempty,min=1,max=150"`
-	ExamPreset    string  `json:"exam_preset" validate:"omitempty,max=100"`
+	QuestionCount    int     `json:"question_count" validate:"omitempty,min=1,max=150"`
+	TimeLimitMinutes int     `json:"time_limit_minutes" validate:"omitempty,min=0,max=360"`
+	ExamPreset       string  `json:"exam_preset" validate:"omitempty,max=100"`
 	UseWebSources bool    `json:"use_web_sources"`
 	Provider      string  `json:"provider" validate:"omitempty"`
 	Model         string  `json:"model" validate:"omitempty"`
