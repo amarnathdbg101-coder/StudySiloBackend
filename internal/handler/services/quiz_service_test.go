@@ -38,6 +38,13 @@ func (m *mockQuizRepo) AddQuestionsToQuiz(_ context.Context, quizID string, ques
 	return nil
 }
 
+func (m *mockQuizRepo) UpdateQuizTotalQuestions(_ context.Context, quizID string, totalQuestions int) error {
+	if q, ok := m.quizzes[quizID]; ok {
+		q.TotalQuestions = totalQuestions
+	}
+	return nil
+}
+
 func (m *mockQuizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error) {
 	q, ok := m.quizzes[id]
 	if !ok || q.UserID != userID {
@@ -152,11 +159,10 @@ func (m *mockCognitiveRepo) ListCurricula(ctx context.Context) ([]*model.ExamCur
 }
 
 func TestQuizService_GenerateAndSubmitFlow(t *testing.T) {
-	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
 	qRepo := &mockQuizRepo{quizzes: make(map[string]*model.Quiz)}
 	cRepo := &mockCognitiveRepo{profiles: make(map[string]*model.CognitiveProfile)}
 
-	service := NewQuizService(qRepo, cRepo, orch)
+	service := NewQuizService(qRepo, cRepo, nil)
 	ctx := context.Background()
 
 	// 1. Generate Quiz
@@ -214,8 +220,7 @@ func TestQuizService_GenerateAndSubmitFlow(t *testing.T) {
 }
 
 func TestQuizService_GuestUserAndFallback(t *testing.T) {
-	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	service := NewQuizService(nil, nil, orch)
+	service := NewQuizService(nil, nil, nil)
 	ctx := context.Background()
 
 	// 1. Generate Quiz as Guest with 5 questions
@@ -486,8 +491,7 @@ func TestQuizService_EarlySubmissionAndUnansweredQuestions(t *testing.T) {
 	ctx := context.Background()
 	quizRepo := &mockQuizRepo{quizzes: make(map[string]*model.Quiz)}
 	cogRepo := &mockCognitiveRepo{profiles: make(map[string]*model.CognitiveProfile)}
-	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
-	svc := NewQuizService(quizRepo, cogRepo, orch)
+	svc := NewQuizService(quizRepo, cogRepo, nil)
 
 	// 1. Generate a 5-question test
 	quiz, err := svc.GenerateQuiz(ctx, "user-early-1", dto.GenerateQuizRequest{
@@ -606,8 +610,8 @@ func TestQuizService_RespectsSupportedQuestionCount(t *testing.T) {
 		want      int
 	}{
 		{25, 25},
-		{100, 100},
-		{200, 150},
+		{50, 50},
+		{100, 50},
 	}
 	for _, tc := range cases {
 		quiz, err := svc.GenerateQuiz(context.Background(), "guest-user", dto.GenerateQuizRequest{
@@ -698,5 +702,19 @@ func TestQuizService_ReturnsAttemptPersistenceErrors(t *testing.T) {
 	var persistenceErr *QuizAttemptPersistenceError
 	if !errors.As(err, &persistenceErr) {
 		t.Fatalf("expected explicit attempt persistence error, got %v", err)
+	}
+}
+
+func TestQuizService_AIFailureDoesNotInjectFakeQuestions(t *testing.T) {
+	orch := ai.NewOrchestrator([]string{}, []string{}, []string{})
+	svc := NewQuizService(nil, nil, orch)
+
+	_, err := svc.GenerateQuiz(context.Background(), "guest-user", dto.GenerateQuizRequest{
+		Topic:         "DBMS",
+		Difficulty:    "medium",
+		QuestionCount: 5,
+	})
+	if err == nil {
+		t.Fatal("expected error when AI orchestrator fails instead of injecting fake fallback questions")
 	}
 }

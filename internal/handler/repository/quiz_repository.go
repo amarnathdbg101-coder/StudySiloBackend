@@ -16,6 +16,7 @@ import (
 type QuizRepository interface {
 	CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz, questions []*model.QuizQuestion) error
 	AddQuestionsToQuiz(ctx context.Context, quizID string, questions []*model.QuizQuestion) error
+	UpdateQuizTotalQuestions(ctx context.Context, quizID string, totalQuestions int) error
 	GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error)
 	ListQuizzesByUser(ctx context.Context, userID string) ([]*model.Quiz, error)
 	DeleteQuiz(ctx context.Context, id, userID string) error
@@ -173,6 +174,15 @@ func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questi
 	}
 
 	return tx.Commit(ctx)
+}
+
+// UpdateQuizTotalQuestions updates total_questions if fewer AI questions were generated than requested.
+func (r *quizRepo) UpdateQuizTotalQuestions(ctx context.Context, quizID string, totalQuestions int) error {
+	if totalQuestions <= 0 {
+		return nil
+	}
+	_, err := r.db.Exec(ctx, `UPDATE quizzes SET total_questions = $2 WHERE id = $1`, quizID, totalQuestions)
+	return err
 }
 
 func (r *quizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error) {

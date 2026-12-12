@@ -37,21 +37,20 @@ func main() {
 	} else {
 		defer db.Close()
 
-		// Apply versioned schema changes before running compatibility checks.
+		// Apply versioned schema changes and always run idempotent compatibility checks.
 		if err := migration.RunAutoMigrations(cfg.DBURL); err != nil {
 			if strings.EqualFold(cfg.Env, "production") {
 				logger.Fatal("database migration failed", zap.Error(err))
 			}
 			logger.Warn("auto-migration notice", zap.Error(err))
-		} else {
-			if err := migration.EnsureSchemaColumns(db); err != nil {
-				if strings.EqualFold(cfg.Env, "production") {
-					logger.Fatal("database schema verification failed", zap.Error(err))
-				}
-				logger.Warn("database schema verification warning", zap.Error(err))
-			} else {
-				logger.Info("database migrations and schema checks verified successfully")
+		}
+		if err := migration.EnsureSchemaColumns(db); err != nil {
+			if strings.EqualFold(cfg.Env, "production") {
+				logger.Fatal("database schema verification failed", zap.Error(err))
 			}
+			logger.Warn("database schema verification warning", zap.Error(err))
+		} else {
+			logger.Info("database migrations and schema checks verified successfully")
 		}
 	}
 

@@ -136,8 +136,8 @@ func (s *quizService) GenerateQuizStream(ctx context.Context, userID string, req
 	if qCount <= 0 {
 		qCount = 5
 	}
-	if qCount > 150 {
-		qCount = 150
+	if qCount > 50 {
+		qCount = 50
 	}
 	difficulty := strings.ToLower(strings.TrimSpace(req.Difficulty))
 	if difficulty == "" {
@@ -415,15 +415,7 @@ RULES:
 		}
 
 		if len(questions) == 0 {
-			// Fallback to domain seed if AI failed on first seed so user still starts immediately
-			fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, seedCount)
-			for _, f := range fallbacks {
-				stem := normalizeQuestionStem(f.QuestionText)
-				if stem != "" {
-					seenStem[stem] = true
-				}
-				questions = append(questions, f)
-			}
+			return nil, errors.New("AI could not generate questions right now. Please try again.")
 		}
 
 		if len(questions) < qCount {
@@ -690,16 +682,20 @@ func (s *quizService) fillRemainingQuestionsInBackground(
 	}
 	wg.Wait()
 
-	// Top-up fallback if any batches fell short
+	// If AI could not reach totalTarget, update total_questions to the actual real AI count
+	// instead of inserting fake/default fallback questions.
 	seenMu.Lock()
-	shortfall := totalTarget - currentTotal
+	actualTotal := currentTotal
 	seenMu.Unlock()
-	if shortfall > 0 {
-		fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, shortfall)
-		if len(fallbacks) > shortfall {
-			fallbacks = fallbacks[:shortfall]
+	if actualTotal < totalTarget && actualTotal > 0 {
+		if isPersisted && s.quizRepo != nil {
+			_ = s.quizRepo.UpdateQuizTotalQuestions(bgCtx, quizID, actualTotal)
 		}
-		appendAndPersist(fallbacks)
+		if memQ := s.getInMemoryQuiz(quizID); memQ != nil {
+			updated := *memQ
+			updated.TotalQuestions = actualTotal
+			s.saveInMemoryQuiz(&updated)
+		}
 	}
 }
 
