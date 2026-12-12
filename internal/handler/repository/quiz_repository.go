@@ -15,6 +15,7 @@ import (
 
 type QuizRepository interface {
 	CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz, questions []*model.QuizQuestion) error
+	AddQuestionsToQuiz(ctx context.Context, quizID string, questions []*model.QuizQuestion) error
 	GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error)
 	ListQuizzesByUser(ctx context.Context, userID string) ([]*model.Quiz, error)
 	DeleteQuiz(ctx context.Context, id, userID string) error
@@ -43,6 +44,11 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		testType = "mcq"
 	}
 
+	totalQ := quiz.TotalQuestions
+	if totalQ <= 0 {
+		totalQ = len(questions)
+	}
+
 	// 1. Insert Quiz with test_type
 	quizQuery := `
 		INSERT INTO quizzes (user_id, course_id, note_id, title, topic, difficulty, test_type, total_questions, created_at)
@@ -51,7 +57,7 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 	`
 	if err := tx.QueryRow(ctx, quizQuery,
 		quiz.UserID, quiz.CourseID, quiz.NoteID,
-		quiz.Title, quiz.Topic, quiz.Difficulty, testType, len(questions),
+		quiz.Title, quiz.Topic, quiz.Difficulty, testType, totalQ,
 	).Scan(&quiz.ID, &quiz.CreatedAt); err != nil {
 		// Fallback for legacy DB schema without test_type column
 		legacyQuizQuery := `
@@ -61,7 +67,7 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 		`
 		if legacyErr := tx.QueryRow(ctx, legacyQuizQuery,
 			quiz.UserID, quiz.CourseID, quiz.NoteID,
-			quiz.Title, quiz.Topic, quiz.Difficulty, len(questions),
+			quiz.Title, quiz.Topic, quiz.Difficulty, totalQ,
 		).Scan(&quiz.ID, &quiz.CreatedAt); legacyErr != nil {
 			return fmt.Errorf("failed to insert quiz: %w", err)
 		}
@@ -114,6 +120,59 @@ func (r *quizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.Quiz
 
 	quiz.Questions = questions
 	return nil
+}
+
+// AddQuestionsToQuiz appends newly generated background-worker questions to an existing quiz.
+func (r *quizRepo) AddQuestionsToQuiz(ctx context.Context, quizID string, questions []*model.QuizQuestion) error {
+	if len(questions) == 0 {
+		return nil
+	}
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	qQuery := `
+		INSERT INTO quiz_questions (quiz_id, question_type, question_text, options, correct_option_index, explanation, trap_warning, model_answer, rubric, max_marks, difficulty, topic, source_url, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW())
+		RETURNING id, created_at
+	`
+	for _, q := range questions {
+		q.QuizID = quizID
+		if q.QuestionType == "" {
+			q.QuestionType = "mcq"
+		}
+		if q.MaxMarks <= 0 {
+			if q.QuestionType == "subjective" {
+				q.MaxMarks = 5
+			} else {
+				q.MaxMarks = 1
+			}
+		}
+		optJSON, _ := json.Marshal(q.Options)
+		rubricJSON, _ := json.Marshal(q.Rubric)
+
+		if err := tx.QueryRow(ctx, qQuery,
+			quizID, q.QuestionType, q.QuestionText, optJSON, q.CorrectOptionIndex,
+			q.Explanation, q.TrapWarning, q.ModelAnswer, rubricJSON, q.MaxMarks,
+			q.Difficulty, q.Topic, q.SourceURL,
+		).Scan(&q.ID, &q.CreatedAt); err != nil {
+			legacyQQuery := `
+				INSERT INTO quiz_questions (quiz_id, question_text, options, correct_option_index, explanation, trap_warning, difficulty, topic, created_at)
+				VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
+				RETURNING id, created_at
+			`
+			if lErr := tx.QueryRow(ctx, legacyQQuery,
+				quizID, q.QuestionText, optJSON, q.CorrectOptionIndex,
+				q.Explanation, q.TrapWarning, q.Difficulty, q.Topic,
+			).Scan(&q.ID, &q.CreatedAt); lErr != nil {
+				return fmt.Errorf("failed to append question: %w", err)
+			}
+		}
+	}
+
+	return tx.Commit(ctx)
 }
 
 func (r *quizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error) {

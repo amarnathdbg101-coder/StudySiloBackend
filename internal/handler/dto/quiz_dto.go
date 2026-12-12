@@ -20,8 +20,8 @@ type GenerateQuizRequest struct {
 
 type QuestionAnswerInput struct {
 	QuestionID     string `json:"question_id" validate:"required"`
-	QuestionType   string `json:"question_type,omitempty" validate:"omitempty,oneof=mcq subjective"`
-	SelectedOption int    `json:"selected_option"` // For MCQ: 0-3 (or -1 if skipped)
+	QuestionType   string `json:"question_type,omitempty" validate:"omitempty,oneof=mcq true_false assertion_reason subjective"`
+	SelectedOption int    `json:"selected_option"` // For objective choice: 0-3 (or -1 if skipped)
 	AnswerText     string `json:"answer_text,omitempty"` // For Subjective: written answer
 }
 

@@ -336,11 +336,11 @@ RULES:
 	}
 	aiLanguage := middleware.GetAILanguage(ctx)
 	systemPrompt += ai.BuildLanguageInstruction(aiLanguage)
+	if examDirective := buildExamPresetDirective(profile.TargetExam); examDirective != "" {
+		systemPrompt += "\n" + examDirective
+	}
 
-	userPrompt := fmt.Sprintf("Topic: %s\nTest Format: %s\nTarget Difficulty: %s%s\nExact Question Count: %d%s\nTarget Exam: %s\nAcademic Level: %s",
-		req.Topic, testType, difficulty, diffInstruction, qCount, weakContext, profile.TargetExam, profile.AcademicLevel)
-
-	// Optional Internet-Grounded Question Sourcing via Serper.dev
+	// Optional Internet-Grounded Question Sourcing via Serper.dev (2.5s tight cap so quiz start is never stalled)
 	webContext := ""
 	if req.UseWebSources {
 		emitProgress(QuizProgressEvent{
@@ -350,7 +350,9 @@ RULES:
 		})
 		serperKeys := utils.MustLoad().SerperAPIKeys
 		if len(serperKeys) > 0 {
-			snippets := ai.SearchQuizWebSources(ctx, req.Topic, profile.TargetExam, testType, serperKeys, 10)
+			webCtx, webCancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+			snippets := ai.SearchQuizWebSources(webCtx, req.Topic, profile.TargetExam, testType, serperKeys, 8)
+			webCancel()
 			if len(snippets) > 0 {
 				var wb strings.Builder
 				wb.WriteString("\n\nREAL WEB & PYQ REFERENCE SOURCES (use these real exam patterns/concepts and include matching source_url when grounded):\n")
@@ -370,115 +372,66 @@ RULES:
 	}
 	modelName := strings.TrimSpace(req.Model)
 	if modelName == "" {
-		modelName = "gemini-2.0-flash"
+		if strings.EqualFold(provider, "openai") {
+			modelName = "gpt-4o-mini"
+		} else {
+			modelName = "gemini-3.5-flash-lite"
+		}
 	}
 
-	// Scalable Batch Generation (12 questions per batch, up to 3 concurrent workers for 100-150 Qs)
-	const batchSize = 12
-	if s.orchestrator != nil {
-		var batchCounts []int
-		remaining := qCount
-		for remaining > 0 {
-			take := batchSize
-			if remaining < take {
-				take = remaining
-			}
-			batchCounts = append(batchCounts, take)
-			remaining -= take
-		}
+	seenStem := make(map[string]bool)
+	needBackgroundFill := false
 
-		totalBatches := len(batchCounts)
+	if s.orchestrator != nil {
+		// INSTANT START: For >5 questions, generate first 2 questions synchronously (~2s) so user starts solving immediately,
+		// while a background worker generates and persists the remaining questions incrementally.
+		seedCount := 2
+		if qCount <= 5 {
+			seedCount = qCount
+		}
 		emitProgress(QuizProgressEvent{
 			Stage:           "generating",
-			Message:         fmt.Sprintf("Generating %d questions across %d batch(es)...", qCount, totalBatches),
-			TotalBatches:    totalBatches,
+			Message:         fmt.Sprintf("Preparing first %d question(s) so you can start right away...", seedCount),
+			TotalBatches:    1,
 			TargetQuestions: qCount,
 		})
 
-		type batchResult struct {
-			idx       int
-			questions []*model.QuizQuestion
-		}
-		results := make([]batchResult, totalBatches)
-		sem := make(chan struct{}, 3)
-		var wg sync.WaitGroup
-		var progMu sync.Mutex
-		completedBatches := 0
-		readyCount := 0
+		seedPrompt := fmt.Sprintf("Topic: %s\nTest Format: %s\nTarget Difficulty: %s%s\nExact Question Count: %d%s\nTarget Exam: %s\nAcademic Level: %s%s",
+			req.Topic, testType, difficulty, diffInstruction, seedCount, weakContext, profile.TargetExam, profile.AcademicLevel, webContext)
 
-		for bIdx, bCount := range batchCounts {
-			wg.Add(1)
-			go func(idx, count int) {
-				defer wg.Done()
-				sem <- struct{}{}
-				defer func() { <-sem }()
+		seedCtx, seedCancel := context.WithTimeout(ctx, 25*time.Second)
+		seedParsed := s.generateQuizBatch(seedCtx, req.APIKey, provider, modelName, systemPrompt, seedPrompt, req.Topic, difficulty)
+		seedCancel()
 
-				batchFocus := ""
-				if totalBatches > 1 {
-					batchFocus = fmt.Sprintf("\nBatch %d of %d: Cover distinct sub-topics, angles, and unique questions not overlapping with other batches.", idx+1, totalBatches)
-				}
-				batchUserPrompt := fmt.Sprintf("Topic: %s\nTest Format: %s\nTarget Difficulty: %s%s\nExact Question Count: %d%s\nTarget Exam: %s\nAcademic Level: %s%s%s",
-					req.Topic, testType, difficulty, diffInstruction, count, weakContext, profile.TargetExam, profile.AcademicLevel, batchFocus, webContext)
-
-				parsed := s.generateQuizBatch(ctx, req.APIKey, provider, modelName, systemPrompt, batchUserPrompt, req.Topic, difficulty)
-				results[idx] = batchResult{idx: idx, questions: parsed}
-
-				progMu.Lock()
-				completedBatches++
-				readyCount += len(parsed)
-				if readyCount > qCount {
-					readyCount = qCount
-				}
-				emitProgress(QuizProgressEvent{
-					Stage:            "generating",
-					Message:          fmt.Sprintf("Batch %d/%d complete (%d/%d questions ready)", completedBatches, totalBatches, readyCount, qCount),
-					CompletedBatches: completedBatches,
-					TotalBatches:     totalBatches,
-					QuestionsReady:   readyCount,
-					TargetQuestions:  qCount,
-				})
-				progMu.Unlock()
-			}(bIdx, bCount)
-		}
-		wg.Wait()
-
-		// Merge and deduplicate across batches by normalized question stem
-		seenStem := make(map[string]bool)
-		for _, res := range results {
-			for _, q := range res.questions {
-				stem := normalizeQuestionStem(q.QuestionText)
-				if stem == "" || seenStem[stem] {
-					continue
-				}
+		for _, q := range seedParsed {
+			if len(questions) >= seedCount {
+				break
+			}
+			stem := normalizeQuestionStem(q.QuestionText)
+			if stem != "" && !seenStem[stem] {
 				seenStem[stem] = true
 				questions = append(questions, q)
 			}
 		}
 
-		// Top-up retry if deduplication or AI truncation left us short
-		if len(questions) < qCount {
-			needed := qCount - len(questions)
-			if needed > batchSize {
-				needed = batchSize
-			}
-			topUpPrompt := fmt.Sprintf("%s\nGenerate %d MORE unique questions avoiding any duplicates.", userPrompt, needed)
-			extra := s.generateQuizBatch(ctx, req.APIKey, provider, modelName, systemPrompt, topUpPrompt, req.Topic, difficulty)
-			for _, q := range extra {
-				if len(questions) >= qCount {
-					break
-				}
-				stem := normalizeQuestionStem(q.QuestionText)
-				if stem != "" && !seenStem[stem] {
+		if len(questions) == 0 {
+			// Fallback to domain seed if AI failed on first seed so user still starts immediately
+			fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, seedCount)
+			for _, f := range fallbacks {
+				stem := normalizeQuestionStem(f.QuestionText)
+				if stem != "" {
 					seenStem[stem] = true
-					questions = append(questions, q)
 				}
+				questions = append(questions, f)
 			}
 		}
-	}
 
-	// Last-resort pad only if AI completely failed
-	if len(questions) < qCount {
-		fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, qCount-len(questions))
+		if len(questions) < qCount {
+			needBackgroundFill = true
+		}
+	} else {
+		// Unit-test / no-orchestrator path: generate all requested questions synchronously
+		fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, qCount)
 		for _, f := range fallbacks {
 			if len(questions) >= qCount {
 				break
@@ -486,13 +439,10 @@ RULES:
 			questions = append(questions, f)
 		}
 	}
-	if len(questions) > qCount {
-		questions = questions[:qCount]
-	}
 
 	emitProgress(QuizProgressEvent{
 		Stage:            "saving",
-		Message:          fmt.Sprintf("Saving %d questions to your Quiz Library...", len(questions)),
+		Message:          fmt.Sprintf("Launching quiz (%d/%d ready, rest loading in background)...", len(questions), qCount),
 		CompletedBatches: 1,
 		TotalBatches:     1,
 		QuestionsReady:   len(questions),
@@ -500,6 +450,84 @@ RULES:
 	})
 
 	quizID := uuid.New().String()
+	normalizeQuestionsBatch(questions, quizID, req.Topic, difficulty)
+
+	titlePrefix := "Adaptive Quiz"
+	if testType == "subjective" {
+		titlePrefix = "Subjective Examination"
+	} else if testType == "mixed" {
+		titlePrefix = "Comprehensive Exam (MCQ + Subjective)"
+	}
+
+	quiz := &model.Quiz{
+		ID:             quizID,
+		UserID:         userID,
+		CourseID:       req.CourseID,
+		NoteID:         req.NoteID,
+		Title:          fmt.Sprintf("%s: %s", titlePrefix, req.Topic),
+		Topic:          req.Topic,
+		Difficulty:     difficulty,
+		TestType:       testType,
+		TotalQuestions: qCount,
+		CreatedAt:      time.Now(),
+		Questions:      questions,
+	}
+
+	// Always save in-memory so guest users or DB hiccups never fail quiz retrieval and grading
+	s.saveInMemoryQuiz(quiz)
+
+	// Persist to database if user is authenticated (non-guest)
+	isPersisted := false
+	if userID != "" && userID != "guest-user" && s.quizRepo != nil {
+		dbQuiz := *quiz
+		if req.CourseID != nil && !isValidUUID(*req.CourseID) {
+			dbQuiz.CourseID = nil
+		}
+		if req.NoteID != nil && !isValidUUID(*req.NoteID) {
+			dbQuiz.NoteID = nil
+		}
+		if err := s.quizRepo.CreateQuizWithQuestions(ctx, &dbQuiz, questions); err != nil {
+			zap.L().Warn("Could not persist quiz to database (FK constraint or guest session), using in-memory session", zap.Error(err))
+		} else {
+			quiz.ID = dbQuiz.ID
+			quiz.Persisted = true
+			isPersisted = true
+			for _, q := range questions {
+				q.QuizID = quiz.ID
+			}
+			s.saveInMemoryQuiz(quiz)
+		}
+	}
+
+	// Launch detached background worker pool to stream remaining questions into DB + memory
+	if needBackgroundFill {
+		go s.fillRemainingQuestionsInBackground(
+			quiz.ID, isPersisted, req, profile.TargetExam, profile.AcademicLevel,
+			testType, difficulty, diffInstruction, weakContext, webContext,
+			systemPrompt, provider, modelName, qCount, len(questions), seenStem,
+		)
+	}
+
+	return quiz, nil
+}
+
+func buildExamPresetDirective(examPreset string) string {
+	lower := strings.ToLower(strings.TrimSpace(examPreset))
+	switch {
+	case strings.Contains(lower, "gate"):
+		return "EXAM CALIBRATION (GATE / Tech): Focus on analytical problem-solving, numerical calculations, code/algorithm trace, boundary conditions, and tricky conceptual distractors matching official GATE standards."
+	case strings.Contains(lower, "upsc"):
+		return "EXAM CALIBRATION (UPSC / GS): Frame multi-statement analytical questions ('Consider the following statements...'), policy/conceptual nuances, and classic elimination traps matching UPSC Prelims/Mains standards."
+	case strings.Contains(lower, "jee") || strings.Contains(lower, "neet"):
+		return "EXAM CALIBRATION (JEE / NEET): Emphasize multi-concept application, exact SI units, formula derivations, assertion-reason logic, and common sign/unit traps."
+	case strings.Contains(lower, "coding") || strings.Contains(lower, "interview"):
+		return "EXAM CALIBRATION (Coding / Tech Interviews): Focus on time/space complexity, dry-run output prediction, corner cases (empty/null/overflow), and practical engineering trade-offs."
+	default:
+		return "EXAM CALIBRATION (University / Academic): Balance clear foundational understanding with conceptual reasoning, accurate terminology, and common student misconceptions."
+	}
+}
+
+func normalizeQuestionsBatch(questions []*model.QuizQuestion, quizID, defaultTopic, defaultDifficulty string) {
 	for i, q := range questions {
 		if q.ID == "" {
 			q.ID = uuid.New().String()
@@ -509,10 +537,10 @@ RULES:
 			q.CreatedAt = time.Now()
 		}
 		if q.Topic == "" {
-			q.Topic = req.Topic
+			q.Topic = defaultTopic
 		}
 		if q.Difficulty == "" {
-			q.Difficulty = difficulty
+			q.Difficulty = defaultDifficulty
 		}
 		if q.QuestionType == "" {
 			if len(q.Options) >= 2 {
@@ -550,50 +578,112 @@ RULES:
 		}
 		questions[i] = q
 	}
+}
 
-	titlePrefix := "Adaptive Quiz"
-	if testType == "subjective" {
-		titlePrefix = "Subjective Examination"
-	} else if testType == "mixed" {
-		titlePrefix = "Comprehensive Exam (MCQ + Subjective)"
+func (s *quizService) fillRemainingQuestionsInBackground(
+	quizID string,
+	isPersisted bool,
+	req dto.GenerateQuizRequest,
+	targetExam, academicLevel, testType, difficulty, diffInstruction, weakContext, webContext string,
+	systemPrompt, provider, modelName string,
+	totalTarget, alreadyCount int,
+	initialSeen map[string]bool,
+) {
+	bgCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+	defer cancel()
+
+	const chunkSize = 5
+	remaining := totalTarget - alreadyCount
+	if remaining <= 0 {
+		return
 	}
 
-	quiz := &model.Quiz{
-		ID:             quizID,
-		UserID:         userID,
-		CourseID:       req.CourseID,
-		NoteID:         req.NoteID,
-		Title:          fmt.Sprintf("%s: %s", titlePrefix, req.Topic),
-		Topic:          req.Topic,
-		Difficulty:     difficulty,
-		TestType:       testType,
-		TotalQuestions: len(questions),
-		CreatedAt:      time.Now(),
-		Questions:      questions,
+	var batchCounts []int
+	for remaining > 0 {
+		take := chunkSize
+		if remaining < take {
+			take = remaining
+		}
+		batchCounts = append(batchCounts, take)
+		remaining -= take
 	}
 
-	// Always save in-memory so guest users or DB hiccups never fail quiz retrieval and grading
-	s.saveInMemoryQuiz(quiz)
+	var seenMu sync.Mutex
+	seenStem := make(map[string]bool, len(initialSeen))
+	for k, v := range initialSeen {
+		seenStem[k] = v
+	}
 
-	// Persist to database if user is authenticated (non-guest)
-	if userID != "" && userID != "guest-user" && s.quizRepo != nil {
-		dbQuiz := *quiz
-		if req.CourseID != nil && !isValidUUID(*req.CourseID) {
-			dbQuiz.CourseID = nil
+	currentTotal := alreadyCount
+	sem := make(chan struct{}, 3)
+	var wg sync.WaitGroup
+
+	appendAndPersist := func(batch []*model.QuizQuestion) {
+		if len(batch) == 0 {
+			return
 		}
-		if req.NoteID != nil && !isValidUUID(*req.NoteID) {
-			dbQuiz.NoteID = nil
+		normalizeQuestionsBatch(batch, quizID, req.Topic, difficulty)
+
+		if isPersisted && s.quizRepo != nil {
+			if err := s.quizRepo.AddQuestionsToQuiz(bgCtx, quizID, batch); err != nil {
+				zap.L().Warn("Background quiz append to DB failed", zap.String("quiz_id", quizID), zap.Error(err))
+			}
 		}
-		if err := s.quizRepo.CreateQuizWithQuestions(ctx, &dbQuiz, questions); err != nil {
-			zap.L().Warn("Could not persist quiz to database (FK constraint or guest session), using in-memory session", zap.Error(err))
-		} else {
-			quiz.ID = dbQuiz.ID
-			quiz.Persisted = true
-			s.saveInMemoryQuiz(quiz)
+		if memQ := s.getInMemoryQuiz(quizID); memQ != nil {
+			updated := *memQ
+			merged := make([]*model.QuizQuestion, 0, len(memQ.Questions)+len(batch))
+			merged = append(merged, memQ.Questions...)
+			merged = append(merged, batch...)
+			updated.Questions = merged
+			s.saveInMemoryQuiz(&updated)
 		}
 	}
 
-	return quiz, nil
+	for idx, count := range batchCounts {
+		wg.Add(1)
+		go func(bIdx, bCount int) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			batchPrompt := fmt.Sprintf(
+				"Topic: %s\nTest Format: %s\nTarget Difficulty: %s%s\nExact Question Count: %d%s\nTarget Exam: %s\nAcademic Level: %s\nBatch %d: Generate completely fresh, non-repeating questions.%s",
+				req.Topic, testType, difficulty, diffInstruction, bCount, weakContext, targetExam, academicLevel, bIdx+2, webContext,
+			)
+			parsed := s.generateQuizBatch(bgCtx, req.APIKey, provider, modelName, systemPrompt, batchPrompt, req.Topic, difficulty)
+
+			var unique []*model.QuizQuestion
+			seenMu.Lock()
+			for _, q := range parsed {
+				if currentTotal >= totalTarget {
+					break
+				}
+				stem := normalizeQuestionStem(q.QuestionText)
+				if stem == "" || seenStem[stem] {
+					continue
+				}
+				seenStem[stem] = true
+				unique = append(unique, q)
+				currentTotal++
+			}
+			seenMu.Unlock()
+
+			appendAndPersist(unique)
+		}(idx, count)
+	}
+	wg.Wait()
+
+	// Top-up fallback if any batches fell short
+	seenMu.Lock()
+	shortfall := totalTarget - currentTotal
+	seenMu.Unlock()
+	if shortfall > 0 {
+		fallbacks := generateDomainQuestions(req.Topic, difficulty, testType, shortfall)
+		if len(fallbacks) > shortfall {
+			fallbacks = fallbacks[:shortfall]
+		}
+		appendAndPersist(fallbacks)
+	}
 }
 
 func (s *quizService) generateQuizBatch(
@@ -778,7 +868,7 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 				qType = "subjective"
 			}
 		}
-		if qType != "subjective" && (len(q.Options) != 4 || q.CorrectOptionIndex < 0 || q.CorrectOptionIndex >= len(q.Options)) {
+		if qType != "subjective" && (len(q.Options) < 2 || q.CorrectOptionIndex < 0 || q.CorrectOptionIndex >= len(q.Options)) {
 			return nil, fmt.Errorf("quiz contains an invalid multiple-choice question %q", q.ID)
 		}
 
@@ -832,13 +922,13 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 				}
 			}(i, q, studentText, maxMarks)
 		} else {
-			if ans.QuestionType != "" && ans.QuestionType != qType {
+			if ans.QuestionType != "" && ans.QuestionType == "subjective" {
 				return nil, fmt.Errorf("answer type does not match question %q", q.ID)
 			}
 			if studentSelected < -1 || studentSelected >= len(q.Options) {
 				return nil, fmt.Errorf("selected option is out of range for question %q", q.ID)
 			}
-			// Fast deterministic grading for Multiple Choice Questions (MCQ)
+			// Fast deterministic grading for Objective Questions (MCQ, True/False, Assertion-Reason)
 			if studentSelected == -1 {
 				evalResults[i] = evalResult{
 					score:           0,
@@ -851,13 +941,18 @@ func (s *quizService) SubmitQuiz(ctx context.Context, id, userID string, req dto
 			} else {
 				isCorrect := (studentSelected == q.CorrectOptionIndex)
 				score := 0
+				var fbMsg string
 				if isCorrect {
 					score = maxMarks
+					fbMsg = fmt.Sprintf("Correct! You selected %q.", q.Options[studentSelected])
+				} else {
+					fbMsg = fmt.Sprintf("Incorrect: you selected %q, whereas the correct answer is %q.", q.Options[studentSelected], q.Options[q.CorrectOptionIndex])
 				}
 				evalResults[i] = evalResult{
 					score:           score,
 					maxMarks:        maxMarks,
 					isCorrect:       isCorrect,
+					feedback:        fbMsg,
 					studentSelected: studentSelected,
 					studentText:     "",
 				}

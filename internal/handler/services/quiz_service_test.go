@@ -31,6 +31,13 @@ func (m *mockQuizRepo) CreateQuizWithQuestions(ctx context.Context, quiz *model.
 	return nil
 }
 
+func (m *mockQuizRepo) AddQuestionsToQuiz(_ context.Context, quizID string, questions []*model.QuizQuestion) error {
+	if q, ok := m.quizzes[quizID]; ok {
+		q.Questions = append(q.Questions, questions...)
+	}
+	return nil
+}
+
 func (m *mockQuizRepo) GetQuizByID(ctx context.Context, id, userID string) (*model.Quiz, error) {
 	q, ok := m.quizzes[id]
 	if !ok || q.UserID != userID {
