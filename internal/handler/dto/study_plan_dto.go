@@ -19,19 +19,25 @@ type RecordStudyTimeRequest struct {
 
 // GenerateAIStudyPlanRequest - AI se roadmap generate karne ke liye request body
 type GenerateAIStudyPlanRequest struct {
-	ExamName   string   `json:"exam_name" validate:"required"`
-	Syllabus   []string `json:"syllabus" validate:"required,min=1"`
-	TargetDays int      `json:"target_days" validate:"required,min=1,max=365"`
+	ExamName       string   `json:"exam_name" validate:"required"`
+	Syllabus       []string `json:"syllabus" validate:"required,min=1"`
+	TargetDays     int      `json:"target_days" validate:"required,min=1,max=365"`
+	SubjectsPerDay int      `json:"subjects_per_day,omitempty"`
+	DailyHours     float64  `json:"daily_hours,omitempty"`
 	// SaveToDB - agar true hai toh AI response automatically DB mein save ho jaayega
 	SaveToDB bool `json:"save_to_db"`
 }
 
 type GeneratedStudyTask struct {
-	DayNumber int      `json:"day_number"`
-	Title     string   `json:"title"`
-	FocusArea string   `json:"focus_area"`
-	Priority  string   `json:"priority"`
-	Subtasks  []string `json:"subtasks"`
+	ID              string   `json:"id,omitempty"`
+	DayNumber       int      `json:"day_number"`
+	Subject         string   `json:"subject,omitempty"`
+	Title           string   `json:"title"`
+	FocusArea       string   `json:"focus_area"`
+	Priority        string   `json:"priority"`
+	DurationMinutes int      `json:"duration_minutes,omitempty"`
+	IsCompleted     bool     `json:"is_completed,omitempty"`
+	Subtasks        []string `json:"subtasks"`
 }
 
 // GenerateAIStudyPlanResponse - AI roadmap generation ka response (with optional saved roadmap ID)

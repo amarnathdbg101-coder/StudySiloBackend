@@ -20,9 +20,13 @@ type AIRoadmap struct {
 // RoadmapTask ek din ka study schedule item hai.
 // AI generate karta hai - topic, priority aur subtasks ke saath.
 type RoadmapTask struct {
-	DayNumber int      `json:"day_number"`
-	Title     string   `json:"title"`
-	FocusArea string   `json:"focus_area"` // "Theory", "Problem Solving", "PYQ Recall", "Spaced Review"
-	Priority  string   `json:"priority"`   // "high", "medium", "low"
-	Subtasks  []string `json:"subtasks"`
+	ID              string   `json:"id,omitempty"`
+	DayNumber       int      `json:"day_number"`
+	Subject         string   `json:"subject,omitempty"`
+	Title           string   `json:"title"`
+	FocusArea       string   `json:"focus_area"` // "Theory", "Problem Solving", "PYQ Recall", "Spaced Review"
+	Priority        string   `json:"priority"`   // "high", "medium", "low"
+	DurationMinutes int      `json:"duration_minutes,omitempty"`
+	IsCompleted     bool     `json:"is_completed,omitempty"`
+	Subtasks        []string `json:"subtasks"`
 }

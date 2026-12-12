@@ -112,49 +112,105 @@ func (s *studyPlanService) GenerateAIStudyPlan(ctx context.Context, userID strin
 		return nil, fmt.Errorf("AI orchestrator not initialized")
 	}
 
-	systemPrompt := `You are an expert academic curriculum designer and active recall study planner.
+	subjectsPerDay := req.SubjectsPerDay
+	if subjectsPerDay <= 0 {
+		subjectsPerDay = len(req.Syllabus)
+		if subjectsPerDay > 3 {
+			subjectsPerDay = 3
+		}
+	}
+	if subjectsPerDay > len(req.Syllabus) {
+		subjectsPerDay = len(req.Syllabus)
+	}
+	if subjectsPerDay < 1 {
+		subjectsPerDay = 1
+	}
+
+	dailyHours := req.DailyHours
+	if dailyHours <= 0 {
+		dailyHours = 4.0
+	}
+	minsPerTask := int((dailyHours * 60.0) / float64(subjectsPerDay))
+	if minsPerTask < 20 {
+		minsPerTask = 20
+	}
+
+	systemPrompt := fmt.Sprintf(`You are an expert academic curriculum designer and active recall study planner.
+CRITICAL TIMETABLE RULE:
+- The student provided %d syllabus subjects/modules and wants to study %d DIFFERENT subjects per day (%.1f hours/day total, ~%d minutes per subject task).
+- For EACH day (from day_number 1 up to target_days, at least 7 days or target_days if smaller), generate EXACTLY %d tasks — ONE topic per DIFFERENT subject in round-robin rotation so ALL %d subjects are covered fairly across the week!
+- NEVER put multiple topics from the same subject on the same day.
+- Each task MUST set "subject" to the exact syllabus subject name it belongs to, "title" to the specific 1-day topic from that subject, and "duration_minutes" to %d.
+
 Generate a structured study roadmap strictly in JSON format matching this schema:
 {
   "exam_name": "string",
-  "overview": "string (high-level strategy & spaced repetition advice)",
+  "overview": "string (high-level strategy & multi-subject rotation advice)",
   "schedule": [
     {
       "day_number": 1,
-      "title": "Module/Topic Title",
-      "focus_area": "Core Concept / Derivation / Problem Solving",
+      "subject": "Exact Subject Name from Syllabus",
+      "title": "Specific 1-Day Topic Title",
+      "focus_area": "Core Concept / Derivation / Problem Solving / PYQ Recall",
       "priority": "high | medium | low",
+      "duration_minutes": %d,
       "subtasks": ["Action task 1", "Action task 2"]
     }
   ]
-}`
+}`, len(req.Syllabus), subjectsPerDay, dailyHours, minsPerTask, subjectsPerDay, len(req.Syllabus), minsPerTask, minsPerTask)
 	aiLanguage := middleware.GetAILanguage(ctx)
 	systemPrompt += ai.BuildLanguageInstruction(aiLanguage)
 
-	userPrompt := fmt.Sprintf("Exam Name: %s\nTarget Study Days: %d\nSyllabus Topics:\n- %s",
-		req.ExamName, req.TargetDays, strings.Join(req.Syllabus, "\n- "))
+	planDays := req.TargetDays
+	if planDays > 14 {
+		planDays = 14
+	}
+	userPrompt := fmt.Sprintf("Exam Name: %s\nTarget Study Days: %d (generate schedule for Days 1..%d)\nSubjects Per Day: %d\nDaily Hours: %.1f\nSyllabus Subjects:\n- %s",
+		req.ExamName, req.TargetDays, planDays, subjectsPerDay, dailyHours, strings.Join(req.Syllabus, "\n- "))
 
 	var response dto.GenerateAIStudyPlanResponse
-	if err := s.orchestrator.GenerateStructured(ctx, systemPrompt, userPrompt, &response); err != nil {
-		// Fallback schedule generator if AI unmarshal fails
+	if err := s.orchestrator.GenerateStructured(ctx, systemPrompt, userPrompt, &response); err != nil || len(response.Schedule) == 0 {
+		// Round-robin multi-subject fallback generator across all provided syllabus subjects
+		var fallbackTasks []dto.GeneratedStudyTask
+		focusModes := []string{"Core Concept & Theory", "Problem Solving & Numericals", "PYQ Active Recall", "Spaced Review"}
+		cursor := 0
+		for d := 1; d <= planDays; d++ {
+			for slot := 0; slot < subjectsPerDay; slot++ {
+				subj := req.Syllabus[cursor%len(req.Syllabus)]
+				phaseNum := (cursor / len(req.Syllabus)) + 1
+				focus := focusModes[(d+slot-1)%len(focusModes)]
+				fallbackTasks = append(fallbackTasks, dto.GeneratedStudyTask{
+					DayNumber:       d,
+					Subject:         subj,
+					Title:           fmt.Sprintf("%s — Unit %d: %s", subj, phaseNum, focus),
+					FocusArea:       focus,
+					Priority:        "high",
+					DurationMinutes: minsPerTask,
+					Subtasks: []string{
+						fmt.Sprintf("Cover 1 focused topic from %s (%d min)", subj, minsPerTask),
+						"Solve 5-10 practice questions & note key formulas",
+					},
+				})
+				cursor++
+			}
+		}
 		response = dto.GenerateAIStudyPlanResponse{
 			ExamName: req.ExamName,
-			Overview: fmt.Sprintf("Comprehensive %d-day active recall study plan for %s.", req.TargetDays, req.ExamName),
-			Schedule: []dto.GeneratedStudyTask{
-				{
-					DayNumber: 1,
-					Title:     "Foundational Concepts & Core Principles",
-					FocusArea: "Theory & Definitions",
-					Priority:  "high",
-					Subtasks:  []string{"Read core definitions", "Create 5 active recall flashcards"},
-				},
-				{
-					DayNumber: 2,
-					Title:     "Formula Derivations & Numerical Practice",
-					FocusArea: "Problem Solving",
-					Priority:  "high",
-					Subtasks:  []string{"Solve 10 practice numericals", "Review common exam traps"},
-				},
-			},
+			Overview: fmt.Sprintf("Balanced %d-subject/day rotation plan covering all %d syllabus subjects (%.1f hrs/day).", subjectsPerDay, len(req.Syllabus), dailyHours),
+			Schedule: fallbackTasks,
+		}
+	} else {
+		// Ensure every AI-generated task has subject & duration_minutes populated cleanly
+		for i := range response.Schedule {
+			if strings.TrimSpace(response.Schedule[i].ID) == "" {
+				response.Schedule[i].ID = fmt.Sprintf("task-d%d-%d", response.Schedule[i].DayNumber, i)
+			}
+			if strings.TrimSpace(response.Schedule[i].Subject) == "" && len(req.Syllabus) > 0 {
+				response.Schedule[i].Subject = req.Syllabus[i%len(req.Syllabus)]
+			}
+			if response.Schedule[i].DurationMinutes <= 0 {
+				response.Schedule[i].DurationMinutes = minsPerTask
+			}
 		}
 	}
 
@@ -180,12 +236,20 @@ func (s *studyPlanService) SaveRoadmap(ctx context.Context, userID string, req d
 	// DTO ke GeneratedStudyTask ko model.RoadmapTask mein convert karo
 	tasks := make([]model.RoadmapTask, len(req.Schedule))
 	for i, t := range req.Schedule {
+		taskID := strings.TrimSpace(t.ID)
+		if taskID == "" {
+			taskID = fmt.Sprintf("task-d%d-%d", t.DayNumber, i)
+		}
 		tasks[i] = model.RoadmapTask{
-			DayNumber: t.DayNumber,
-			Title:     t.Title,
-			FocusArea: t.FocusArea,
-			Priority:  t.Priority,
-			Subtasks:  t.Subtasks,
+			ID:              taskID,
+			DayNumber:       t.DayNumber,
+			Subject:         t.Subject,
+			Title:           t.Title,
+			FocusArea:       t.FocusArea,
+			Priority:        t.Priority,
+			DurationMinutes: t.DurationMinutes,
+			IsCompleted:     t.IsCompleted,
+			Subtasks:        t.Subtasks,
 		}
 	}
 
@@ -250,12 +314,20 @@ func (s *studyPlanService) UpdateRoadmap(ctx context.Context, id, userID string,
 	if len(req.Schedule) > 0 {
 		tasks := make([]model.RoadmapTask, len(req.Schedule))
 		for i, t := range req.Schedule {
+			taskID := strings.TrimSpace(t.ID)
+			if taskID == "" {
+				taskID = fmt.Sprintf("task-d%d-%d", t.DayNumber, i)
+			}
 			tasks[i] = model.RoadmapTask{
-				DayNumber: t.DayNumber,
-				Title:     t.Title,
-				FocusArea: t.FocusArea,
-				Priority:  t.Priority,
-				Subtasks:  t.Subtasks,
+				ID:              taskID,
+				DayNumber:       t.DayNumber,
+				Subject:         t.Subject,
+				Title:           t.Title,
+				FocusArea:       t.FocusArea,
+				Priority:        t.Priority,
+				DurationMinutes: t.DurationMinutes,
+				IsCompleted:     t.IsCompleted,
+				Subtasks:        t.Subtasks,
 			}
 		}
 		roadmap.Schedule = tasks
