@@ -81,6 +81,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	flashcardRepo := repository.NewFlashcardRepo(db, logger)
 	doubtCacheRepo := repository.NewDoubtCacheRepo(db, logger)
 	imageCacheRepo := repository.NewImageCacheRepo(db, logger)
+	studentTodoRepo := repository.NewStudentTodoRepo(db, logger)
 
 	// 4. Domain & AI Services
 	aiOrchestrator := ai.NewOrchestrator(cfg.GeminiAPIKeys, cfg.OpenAIAPIKeys, cfg.ClaudeAPIKeys)
@@ -93,6 +94,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	flashcardService := services.NewFlashcardService(flashcardRepo, aiOrchestrator, logger)
 	quizService := services.NewQuizService(quizRepo, cognitiveRepo, aiOrchestrator)
 	studyPlanService := services.NewStudyPlanService(studyPlanRepo, aiRoadmapRepo, aiOrchestrator)
+	studentTodoService := services.NewStudentTodoService(studentTodoRepo)
 	academicService := services.NewAcademicService(courseRepo, folderRepo, noteRepo)
 	syncService := services.NewSyncService(syncRepo)
 	cognitiveService := services.NewCognitiveService(cognitiveRepo, chatRepo, aiOrchestrator, logger)
@@ -103,6 +105,7 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 	quizCtrl := controller.NewQuizController(quizService)
 	cognitiveCtrl := controller.NewCognitiveController(cognitiveService)
 	studyPlanCtrl := controller.NewStudyPlanController(studyPlanService)
+	studentTodoCtrl := controller.NewStudentTodoController(studentTodoService)
 	academicCtrl := controller.NewAcademicController(academicService)
 	syncCtrl := controller.NewSyncController(syncService)
 
@@ -236,6 +239,20 @@ func RouteSetup(db *pgxpool.Pool, logger *zap.Logger) *chi.Mux {
 
 		// Focus Study Minutes & Streak Tracker
 		r.With(middleware.JWTAuth(cfg.JwtSecret)).Post("/profile/study-time", studyPlanCtrl.RecordStudyTime)
+
+		// Simple Student To-Do, Subjects Syllabus & Weekly Routine Auto-Rotation
+		r.Route("/todo", func(r chi.Router) {
+			r.Use(middleware.JWTAuth(cfg.JwtSecret))
+			r.Get("/state", studentTodoCtrl.GetBoardState)
+			r.Post("/subjects", studentTodoCtrl.CreateSubject)
+			r.Delete("/subjects/{id}", studentTodoCtrl.DeleteSubject)
+			r.Post("/routine", studentTodoCtrl.CreateRoutineSlot)
+			r.Delete("/routine/{id}", studentTodoCtrl.DeleteRoutineSlot)
+			r.Post("/tasks", studentTodoCtrl.CreateTask)
+			r.Patch("/tasks/{id}", studentTodoCtrl.UpdateTask)
+			r.Delete("/tasks/{id}", studentTodoCtrl.DeleteTask)
+			r.Post("/backlog/move-today", studentTodoCtrl.MoveBacklogToToday)
+		})
 
 		// Academic Entities (Courses, Folders, Notes with Full-Text Search)
 		r.Group(func(r chi.Router) {
