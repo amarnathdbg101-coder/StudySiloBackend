@@ -2,9 +2,9 @@ package middleware
 
 import (
 	"net/http"
-	"os"
 	"time"
 
+	"github.com/amarnathdbg101-coder/gox/envx"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 )
@@ -12,7 +12,7 @@ import (
 // New initializes and returns a configured *zap.Logger
 func New() *zap.Logger {
 	var config zap.Config
-	if os.Getenv("ENV") == "production" {
+	if envx.Get("ENV", "") == "production" {
 		config = zap.NewProductionConfig()
 	} else {
 		config = zap.NewDevelopmentConfig()

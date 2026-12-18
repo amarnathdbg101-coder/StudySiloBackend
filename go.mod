@@ -1,8 +1,9 @@
 module goProjectStructure
 
-go 1.26.0
+go 1.26.5
 
 require (
+	github.com/amarnathdbg101-coder/gox v0.4.4
 	github.com/aws/aws-sdk-go v1.49.6
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/go-playground/validator/v10 v10.25.0
@@ -10,7 +11,6 @@ require (
 	github.com/golang-migrate/migrate/v4 v4.19.1
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.10.0
-	github.com/joho/godotenv v1.5.1
 	github.com/redis/go-redis/v9 v9.23.0
 	github.com/swaggo/http-swagger/v2 v2.0.2
 	github.com/swaggo/swag v1.8.1

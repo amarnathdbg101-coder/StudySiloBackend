@@ -9,9 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/amarnathdbg101-coder/gox/envx"
 )
 
 type maxOutputTokensKey struct{}
@@ -94,9 +97,23 @@ func getGeminiCandidates(primary string) []string {
 	return list
 }
 
+var aiDialer = &net.Dialer{
+	Timeout:   5 * time.Second,
+	KeepAlive: 30 * time.Second,
+}
+
+func dialAINetwork(ctx context.Context, _, addr string) (net.Conn, error) {
+	network := envx.Get("HTTP_NETWORK", "tcp4")
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		network = "tcp4"
+	}
+	return aiDialer.DialContext(ctx, network, addr)
+}
+
 var fastAIHTTPClient = &http.Client{
 	Timeout: 90 * time.Second,
 	Transport: &http.Transport{
+		DialContext:           dialAINetwork,
 		MaxIdleConns:          200,
 		MaxIdleConnsPerHost:   50,
 		IdleConnTimeout:       90 * time.Second,
@@ -110,6 +127,7 @@ var fastAIHTTPClient = &http.Client{
 // run for 1-3 minutes; HTTP/1.1 avoids HTTP/2 RST_STREAM/GOAWAY mid-stream drops.
 var streamAIHTTPClient = &http.Client{
 	Transport: &http.Transport{
+		DialContext:           dialAINetwork,
 		MaxIdleConns:          200,
 		MaxIdleConnsPerHost:   50,
 		IdleConnTimeout:       90 * time.Second,

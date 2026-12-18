@@ -3,16 +3,16 @@ package utils
 import (
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"sync"
 
-	"github.com/joho/godotenv"
+	"github.com/amarnathdbg101-coder/gox/envx"
 )
 
 type Config struct {
 	Port           string
 	Env            string
+	HTTPNetwork    string
 	DBURL          string
 	RedisURL       string
 	JwtSecret      string
@@ -82,21 +82,14 @@ func validateProductionConfig(env, dbURL, jwtSecret, allowedOrigins string) erro
 func MustLoad() Config {
 	configOnce.Do(func() {
 		// Load .env file only in local development (ignore error if file not found)
-		_ = godotenv.Load(".env")
+		_ = envx.LoadFile()
 
-		port := os.Getenv("PORT")
-		if port == "" {
-			port = "8080"
-		}
+		port := envx.Get("PORT", "8080")
+		env := envx.Get("ENV", "development")
 
-		env := os.Getenv("ENV")
-		if env == "" {
-			env = "development"
-		}
-
-		dbURL := os.Getenv("DATABASE_URL")
-		jwtSecret := os.Getenv("JWT_SECRET")
-		allowedOrigins := os.Getenv("ALLOWED_ORIGINS")
+		dbURL := envx.Get("DATABASE_URL", "")
+		jwtSecret := envx.Get("JWT_SECRET", "")
+		allowedOrigins := envx.Get("ALLOWED_ORIGINS", "*")
 
 		if dbURL == "" {
 			log.Println("WARNING: DATABASE_URL not set in environment or .env. Using fallback local connection.")
@@ -108,34 +101,28 @@ func MustLoad() Config {
 			jwtSecret = "default-dev-secret-key-change-in-production-32chars"
 		}
 
-		if allowedOrigins == "" {
-			allowedOrigins = "*"
-		}
-
-		redisURL := os.Getenv("REDIS_URL")
-		if redisURL == "" {
-			redisURL = "redis://localhost:6379/0"
-		}
+		redisURL := envx.Get("REDIS_URL", "redis://localhost:6379/0")
 
 		cachedConfig = Config{
-			Port:           port,
-			Env:            env,
-			DBURL:          dbURL,
-			RedisURL:       redisURL,
-			JwtSecret:      jwtSecret,
-			AllowedOrigins: allowedOrigins,
-			TrustedProxies: parseCommaList(os.Getenv("TRUSTED_PROXIES")),
-			Bucket:         os.Getenv("R2_BUCKET"),
-			AccessKey:      os.Getenv("R2_ACCESS_KEY"),
-			SecretKey:      os.Getenv("R2_SECRET_KEY"),
-			Endpoint:       os.Getenv("R2_ENDPOINT"),
-			PublicURL:      os.Getenv("R2_PUBLIC_URL"),
-			GeminiAPIKeys:  parseCommaList(getEnvFallback("GEMINI_API_KEYS", "GEMINI_API_KEY")),
-			OpenAIAPIKeys:  parseCommaList(getEnvFallback("OPENAI_API_KEYS", "OPENAI_API_KEY")),
-			ClaudeAPIKeys:  parseCommaList(getEnvFallback("CLAUDE_API_KEYS", "CLAUDE_API_KEY")),
-			SerperAPIKey:    strings.TrimSpace(os.Getenv("SERPER_API_KEY")),
-			SerperAPIKeys:   parseCommaList(getEnvFallback("SERPER_API_KEYS", "SERPER_API_KEY")),
-			GoogleClientIDs: parseCommaList(getEnvFallback("GOOGLE_CLIENT_IDS", "GOOGLE_CLIENT_ID")),
+			Port:            port,
+			Env:             env,
+			HTTPNetwork:     envx.Get("HTTP_NETWORK", "tcp4"),
+			DBURL:           dbURL,
+			RedisURL:        redisURL,
+			JwtSecret:       jwtSecret,
+			AllowedOrigins:  allowedOrigins,
+			TrustedProxies:  envx.Get[[]string]("TRUSTED_PROXIES", nil),
+			Bucket:          envx.Get("R2_BUCKET", ""),
+			AccessKey:       envx.Get("R2_ACCESS_KEY", ""),
+			SecretKey:       envx.Get("R2_SECRET_KEY", ""),
+			Endpoint:        envx.Get("R2_ENDPOINT", ""),
+			PublicURL:       envx.Get("R2_PUBLIC_URL", ""),
+			GeminiAPIKeys:   getEnvListFallback("GEMINI_API_KEYS", "GEMINI_API_KEY"),
+			OpenAIAPIKeys:   getEnvListFallback("OPENAI_API_KEYS", "OPENAI_API_KEY"),
+			ClaudeAPIKeys:   getEnvListFallback("CLAUDE_API_KEYS", "CLAUDE_API_KEY"),
+			SerperAPIKey:    strings.TrimSpace(envx.Get("SERPER_API_KEY", "")),
+			SerperAPIKeys:   getEnvListFallback("SERPER_API_KEYS", "SERPER_API_KEY"),
+			GoogleClientIDs: getEnvListFallback("GOOGLE_CLIENT_IDS", "GOOGLE_CLIENT_ID"),
 		}
 	})
 
@@ -145,16 +132,15 @@ func MustLoad() Config {
 // MustLoadAPI applies web-server-specific production requirements after loading shared configuration.
 func MustLoadAPI() Config {
 	cfg := MustLoad()
-	if err := validateProductionConfig(cfg.Env, os.Getenv("DATABASE_URL"), os.Getenv("JWT_SECRET"), os.Getenv("ALLOWED_ORIGINS")); err != nil {
+	if err := validateProductionConfig(cfg.Env, envx.Get("DATABASE_URL", ""), envx.Get("JWT_SECRET", ""), envx.Get("ALLOWED_ORIGINS", "")); err != nil {
 		log.Fatal(err)
 	}
 	return cfg
 }
 
-func getEnvFallback(primary, fallback string) string {
-	val := os.Getenv(primary)
-	if val == "" {
-		val = os.Getenv(fallback)
+func getEnvListFallback(primary, fallback string) []string {
+	if list := envx.Get[[]string](primary, nil); len(list) > 0 {
+		return list
 	}
-	return val
+	return envx.Get[[]string](fallback, nil)
 }

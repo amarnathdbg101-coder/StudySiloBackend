@@ -2,11 +2,10 @@ package reuse
 
 import (
 	"crypto/rand"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
 	"fmt"
 	"math/big"
+
+	"github.com/amarnathdbg101-coder/gox/authx"
 )
 
 // GenerateCryptoSecureOTP generates an unpredictable 6-digit numeric OTP (100000 - 999999)
@@ -20,13 +19,11 @@ func GenerateCryptoSecureOTP() (string, error) {
 
 // HashOTP computes a SHA-256 keyed hash combining user identifier, OTP, and secret
 func HashOTP(identifier, otp, secret string) string {
-	h := sha256.New()
-	h.Write([]byte(identifier + ":" + otp + ":" + secret))
-	return hex.EncodeToString(h.Sum(nil))
+	return authx.HashToken(identifier + ":" + otp + ":" + secret)
 }
 
 // VerifyOTPHash validates an input OTP against an expected hash in constant time
 func VerifyOTPHash(identifier, otp, secret, expectedHash string) bool {
 	computed := HashOTP(identifier, otp, secret)
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(expectedHash)) == 1
+	return authx.ConstantTimeEqual(computed, expectedHash)
 }

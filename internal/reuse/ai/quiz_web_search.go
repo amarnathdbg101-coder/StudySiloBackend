@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
+
+	"github.com/amarnathdbg101-coder/gox/cachex"
+	"github.com/amarnathdbg101-coder/gox/concx"
 )
 
 // QuizWebSnippet represents a real-world educational/PYQ snippet retrieved from the web.
@@ -20,20 +23,18 @@ type QuizWebSnippet struct {
 	Domain  string `json:"domain"`
 }
 
-type quizWebCacheEntry struct {
-	snippets  []QuizWebSnippet
-	expiresAt time.Time
-}
-
-var (
-	serperWebEndpoint = "https://google.serper.dev/search"
-	quizWebCacheMu    sync.RWMutex
-	quizWebCache      = make(map[string]quizWebCacheEntry)
-)
-
 const (
 	quizWebCacheTTL     = 30 * time.Minute
 	quizWebCacheMaxSize = 200
+)
+
+var (
+	serperWebEndpoint = "https://google.serper.dev/search"
+	quizWebCache      = cachex.New[string, []QuizWebSnippet](
+		cachex.WithMaxEntries[string, []QuizWebSnippet](quizWebCacheMaxSize),
+		cachex.WithDefaultTTL[string, []QuizWebSnippet](quizWebCacheTTL),
+	)
+	errEmptyQuizWebSearch = errors.New("empty quiz web search result")
 )
 
 // SearchQuizWebSources searches the internet via Serper.dev for real PYQs,
@@ -57,50 +58,37 @@ func SearchQuizWebSources(
 	}
 
 	cacheKey := strings.ToLower(fmt.Sprintf("%s|%s|%s", cleanTopic, strings.TrimSpace(examPreset), strings.TrimSpace(testType)))
-	if cached, ok := getCachedQuizWeb(cacheKey); ok {
-		if len(cached) > maxSources {
-			return cached[:maxSources]
-		}
-		return cached
-	}
+	deduped, err := quizWebCache.GetOrLoad(ctx, cacheKey, quizWebCacheTTL, func(loadCtx context.Context) ([]QuizWebSnippet, error) {
+		queries := buildQuizWebQueries(cleanTopic, examPreset, testType)
+		batches, _ := concx.Map(loadCtx, queries, len(queries), func(qCtx context.Context, searchQ string) ([]QuizWebSnippet, error) {
+			return fetchSerperWebSnippets(qCtx, searchQ, rotator, 6), nil
+		})
 
-	queries := buildQuizWebQueries(cleanTopic, examPreset, testType)
-	var (
-		mu      sync.Mutex
-		wg      sync.WaitGroup
-		allSnip []QuizWebSnippet
-	)
-
-	for _, q := range queries {
-		wg.Add(1)
-		go func(searchQ string) {
-			defer wg.Done()
-			snips := fetchSerperWebSnippets(ctx, searchQ, rotator, 6)
-			if len(snips) > 0 {
-				mu.Lock()
-				allSnip = append(allSnip, snips...)
-				mu.Unlock()
+		// Deduplicate by URL and keep up to maxSources
+		seenURL := make(map[string]bool)
+		out := make([]QuizWebSnippet, 0, maxSources)
+		for _, batch := range batches {
+			for _, s := range batch {
+				if s.URL == "" || seenURL[s.URL] {
+					continue
+				}
+				seenURL[s.URL] = true
+				out = append(out, s)
+				if len(out) >= maxSources {
+					return out, nil
+				}
 			}
-		}(q)
-	}
-	wg.Wait()
-
-	// Deduplicate by URL and keep up to maxSources
-	seenURL := make(map[string]bool)
-	deduped := make([]QuizWebSnippet, 0, maxSources)
-	for _, s := range allSnip {
-		if s.URL == "" || seenURL[s.URL] {
-			continue
 		}
-		seenURL[s.URL] = true
-		deduped = append(deduped, s)
-		if len(deduped) >= maxSources {
-			break
+		if len(out) == 0 {
+			return nil, errEmptyQuizWebSearch
 		}
+		return out, nil
+	})
+	if err != nil {
+		return nil
 	}
-
-	if len(deduped) > 0 {
-		setCachedQuizWeb(cacheKey, deduped)
+	if len(deduped) > maxSources {
+		return deduped[:maxSources]
 	}
 	return deduped
 }
@@ -223,42 +211,4 @@ func parseSerperWebResponse(body []byte) []QuizWebSnippet {
 		})
 	}
 	return out
-}
-
-func getCachedQuizWeb(key string) ([]QuizWebSnippet, bool) {
-	quizWebCacheMu.RLock()
-	entry, ok := quizWebCache[key]
-	quizWebCacheMu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return nil, false
-	}
-	out := make([]QuizWebSnippet, len(entry.snippets))
-	copy(out, entry.snippets)
-	return out, true
-}
-
-func setCachedQuizWeb(key string, snippets []QuizWebSnippet) {
-	quizWebCacheMu.Lock()
-	defer quizWebCacheMu.Unlock()
-
-	if len(quizWebCache) >= quizWebCacheMaxSize {
-		now := time.Now()
-		for k, v := range quizWebCache {
-			if now.After(v.expiresAt) {
-				delete(quizWebCache, k)
-			}
-		}
-		if len(quizWebCache) >= quizWebCacheMaxSize {
-			for k := range quizWebCache {
-				delete(quizWebCache, k)
-				break
-			}
-		}
-	}
-	copied := make([]QuizWebSnippet, len(snippets))
-	copy(copied, snippets)
-	quizWebCache[key] = quizWebCacheEntry{
-		snippets:  copied,
-		expiresAt: time.Now().Add(quizWebCacheTTL),
-	}
 }

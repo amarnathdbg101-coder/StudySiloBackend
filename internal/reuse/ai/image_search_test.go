@@ -77,9 +77,7 @@ func TestSearchReferenceImagesRotatesOnExhaustedKey(t *testing.T) {
 	defer func() { serperEndpoint = origEndpoint }()
 
 	// Clear L1 cache for clean test
-	imageCacheMu.Lock()
-	delete(imageCache, "dbms architecture rotation test")
-	imageCacheMu.Unlock()
+	imageCache.Delete("dbms architecture rotation test")
 
 	imgs := SearchReferenceImages(context.Background(), "DBMS architecture rotation test", []string{"exhausted-key-1", "healthy-key-2"}, 5)
 	if len(imgs) != 1 || imgs[0].Title != "DBMS Architecture" {

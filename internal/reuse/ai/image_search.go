@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,7 +16,7 @@ import (
 	"time"
 	"unicode"
 
-	"golang.org/x/sync/singleflight"
+	"github.com/amarnathdbg101-coder/gox/cachex"
 )
 
 // ReferenceImage represents a single web image result displayed in the chat image row.
@@ -27,11 +28,6 @@ type ReferenceImage struct {
 	Link         string `json:"link,omitempty"`
 }
 
-type imageCacheEntry struct {
-	images    []ReferenceImage
-	expiresAt time.Time
-}
-
 const (
 	imageCacheTTL     = 24 * time.Hour
 	imageCacheMaxSize = 500
@@ -41,10 +37,18 @@ const (
 var (
 	imageSearchHTTPClient = &http.Client{
 		Timeout: imageHTTPTimeout,
+		Transport: &http.Transport{
+			DialContext:         dialAINetwork,
+			MaxIdleConns:        50,
+			MaxIdleConnsPerHost: 20,
+			IdleConnTimeout:     60 * time.Second,
+		},
 	}
 
-	imageCacheMu sync.RWMutex
-	imageCache   = make(map[string]imageCacheEntry)
+	imageCache = cachex.New[string, []ReferenceImage](
+		cachex.WithMaxEntries[string, []ReferenceImage](imageCacheMaxSize),
+		cachex.WithDefaultTTL[string, []ReferenceImage](imageCacheTTL),
+	)
 
 	serperRotatorMu  sync.Mutex
 	serperRotatorKey string
@@ -52,7 +56,7 @@ var (
 
 	serperEndpoint = "https://google.serper.dev/images"
 
-	imageSearchSF singleflight.Group
+	errEmptyImageSearch = errors.New("empty image search result")
 )
 
 // blockedImageDomains filters out watermarked stock sites, login-walled redirects, and low-value icon hosts.
@@ -417,37 +421,26 @@ func SearchReferenceImages(ctx context.Context, query string, serperKeys []strin
 
 	_, _, keywords := NormalizeImageQuery(cleanQuery)
 	cacheKey := strings.ToLower(cleanQuery)
-	if cached, ok := getCachedImages(cacheKey); ok {
-		if len(cached) > maxResults {
-			return cached[:maxResults]
-		}
-		return cached
-	}
-
-	// Singleflight prevents duplicate Serper API token usage when concurrent requests ask the same query
-	res, _, _ := imageSearchSF.Do(cacheKey, func() (any, error) {
-		if cached, ok := getCachedImages(cacheKey); ok {
-			return cached, nil
-		}
-
+	// cachex.GetOrLoad provides 64-shard LRU + TTL + built-in singleflight to prevent duplicate Serper API calls.
+	imgs, err := imageCache.GetOrLoad(ctx, cacheKey, imageCacheTTL, func(loadCtx context.Context) ([]ReferenceImage, error) {
 		attempts := rotator.KeyCount()
 		for i := 0; i < attempts; i++ {
-			key, err := rotator.GetNextKey()
+			key, keyErr := rotator.GetNextKey()
 			if key == "" {
 				break
 			}
 			// If all keys are in cooldown, still allow one best-effort try on earliest recovering key
-			_ = err
+			_ = keyErr
 
-			searchCtx, cancel := context.WithTimeout(ctx, imageHTTPTimeout)
+			searchCtx, cancel := context.WithTimeout(loadCtx, imageHTTPTimeout)
 			raw, statusCode := searchSerperImages(searchCtx, cleanQuery, key, maxResults*2)
 			cancel()
 
 			if statusCode == http.StatusOK {
 				rotator.MarkSuccess(key)
 				scored := scoreAndFilterSerperImages(raw, keywords, maxResults)
-				if len(scored) > 0 {
-					setCachedImages(cacheKey, scored)
+				if len(scored) == 0 {
+					return nil, errEmptyImageSearch
 				}
 				return scored, nil
 			}
@@ -461,16 +454,15 @@ func SearchReferenceImages(ctx context.Context, query string, serperKeys []strin
 				rotator.MarkRateLimited(key, 30*time.Second)
 			}
 		}
-		return []ReferenceImage(nil), nil
+		return nil, errEmptyImageSearch
 	})
-
-	if imgs, ok := res.([]ReferenceImage); ok {
-		if len(imgs) > maxResults {
-			return imgs[:maxResults]
-		}
-		return imgs
+	if err != nil {
+		return nil
 	}
-	return nil
+	if len(imgs) > maxResults {
+		return imgs[:maxResults]
+	}
+	return imgs
 }
 
 func scoreAndFilterSerperImages(images []ReferenceImage, keywords []string, maxResults int) []ReferenceImage {
@@ -522,45 +514,6 @@ func scoreAndFilterSerperImages(images []ReferenceImage, keywords []string, maxR
 		}
 	}
 	return out
-}
-
-func getCachedImages(key string) ([]ReferenceImage, bool) {
-	imageCacheMu.RLock()
-	entry, ok := imageCache[key]
-	imageCacheMu.RUnlock()
-	if !ok || time.Now().After(entry.expiresAt) {
-		return nil, false
-	}
-	out := make([]ReferenceImage, len(entry.images))
-	copy(out, entry.images)
-	return out, true
-}
-
-func setCachedImages(key string, images []ReferenceImage) {
-	imageCacheMu.Lock()
-	defer imageCacheMu.Unlock()
-
-	if len(imageCache) >= imageCacheMaxSize {
-		now := time.Now()
-		for k, v := range imageCache {
-			if now.After(v.expiresAt) {
-				delete(imageCache, k)
-			}
-		}
-		if len(imageCache) >= imageCacheMaxSize {
-			for k := range imageCache {
-				delete(imageCache, k)
-				break
-			}
-		}
-	}
-
-	copied := make([]ReferenceImage, len(images))
-	copy(copied, images)
-	imageCache[key] = imageCacheEntry{
-		images:    copied,
-		expiresAt: time.Now().Add(imageCacheTTL),
-	}
 }
 
 func searchSerperImages(ctx context.Context, query, apiKey string, maxResults int) ([]ReferenceImage, int) {

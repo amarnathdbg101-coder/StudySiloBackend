@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 
+	"github.com/amarnathdbg101-coder/gox/envx"
 	"goProjectStructure/internal/handler/dto"
 	"goProjectStructure/internal/handler/model"
 	"goProjectStructure/internal/handler/repository"
@@ -28,7 +30,22 @@ type authUserStore interface {
 var (
 	googleTokenInfoEndpoint = "https://oauth2.googleapis.com/tokeninfo"
 	googleUserInfoEndpoint  = "https://www.googleapis.com/oauth2/v3/userinfo"
-	googleAuthHTTPClient    = &http.Client{Timeout: 8 * time.Second}
+	googleAuthHTTPClient    = &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+				network := strings.ToLower(strings.TrimSpace(envx.Get("HTTP_NETWORK", "tcp4")))
+				switch network {
+				case "tcp", "tcp4", "tcp6":
+				default:
+					network = "tcp4"
+				}
+				return (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+			},
+			MaxIdleConns:    20,
+			IdleConnTimeout: 60 * time.Second,
+		},
+	}
 )
 
 type AuthService struct {

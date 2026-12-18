@@ -4,11 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"os"
-	"strconv"
 	"strings"
 	"time"
 
+	"github.com/amarnathdbg101-coder/gox/envx"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -43,17 +42,13 @@ func ConnectDB(databaseURL string) (*pgxpool.Pool, error) {
 	// Safe default maxConns (25) protects against Supabase/PostgreSQL connection exhaustion.
 	// Allows dynamic scaling via DATABASE_MAX_CONNS and DATABASE_MIN_CONNS env.
 	maxConns := int32(25)
-	if envMax := os.Getenv("DATABASE_MAX_CONNS"); envMax != "" {
-		if val, err := strconv.Atoi(envMax); err == nil && val > 0 {
-			maxConns = int32(val)
-		}
+	if val := envx.Get("DATABASE_MAX_CONNS", 25); val > 0 {
+		maxConns = int32(val)
 	}
 
 	minConns := int32(5)
-	if envMin := os.Getenv("DATABASE_MIN_CONNS"); envMin != "" {
-		if val, err := strconv.Atoi(envMin); err == nil && val >= 0 {
-			minConns = int32(val)
-		}
+	if val := envx.Get("DATABASE_MIN_CONNS", 5); val >= 0 {
+		minConns = int32(val)
 	}
 
 	config.MaxConns = maxConns

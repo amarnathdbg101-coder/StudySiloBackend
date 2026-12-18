@@ -8,12 +8,12 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"goProjectStructure/internal/utils"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/amarnathdbg101-coder/gox/filex"
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/credentials"
 	"github.com/aws/aws-sdk-go/aws/session"
@@ -64,35 +64,41 @@ func UploadToR2(file multipart.File, header *multipart.FileHeader, folder string
 		return "", ErrImageTooLarge
 	}
 
+	meta, safeStream, err := filex.InspectUpload(
+		file,
+		header.Filename,
+		MaxImageSizeBytes,
+		"image/jpeg",
+		"image/png",
+		"image/webp",
+		"application/pdf",
+	)
+	if err != nil {
+		if errors.Is(err, filex.ErrFileTooLarge) {
+			return "", ErrImageTooLarge
+		}
+		if errors.Is(err, filex.ErrUnsupportedMIME) || errors.Is(err, filex.ErrEmptyFile) {
+			return "", ErrInvalidImageType
+		}
+		return "", fmt.Errorf("failed to inspect upload: %w", err)
+	}
+
 	buf := bytes.NewBuffer(nil)
-	if _, err := io.Copy(buf, file); err != nil {
+	if _, err := io.Copy(buf, safeStream); err != nil {
+		if errors.Is(err, filex.ErrFileTooLarge) {
+			return "", ErrImageTooLarge
+		}
 		return "", fmt.Errorf("failed to read file bytes: %w", err)
 	}
 
-	contentType := header.Header.Get("Content-Type")
-	if !allowedContentTypes[contentType] {
-		ext := strings.ToLower(filepath.Ext(header.Filename))
-		switch ext {
-		case ".jpg", ".jpeg":
-			contentType = "image/jpeg"
-		case ".png":
-			contentType = "image/png"
-		case ".webp":
-			contentType = "image/webp"
-		case ".pdf":
-			contentType = "application/pdf"
-		default:
-			return "", ErrInvalidImageType
-		}
-	}
+	contentType := meta.SniffedMIME
 
 	cfg := utils.MustLoad()
 	client := NewR2Client()
 
-	ext := filepath.Ext(header.Filename)
-	fileName := fmt.Sprintf("%s/%d_%s%s", folder, time.Now().UnixNano(), Slugify(strings.TrimSuffix(header.Filename, ext)), ext)
+	fileName := filex.UniqueStorageKey(folder, meta.SafeFilename)
 
-	_, err := client.PutObject(&s3.PutObjectInput{
+	_, err = client.PutObject(&s3.PutObjectInput{
 		Bucket:      aws.String(cfg.Bucket),
 		Key:         aws.String(fileName),
 		Body:        bytes.NewReader(buf.Bytes()),
