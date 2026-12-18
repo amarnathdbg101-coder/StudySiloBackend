@@ -3,7 +3,7 @@ module goProjectStructure
 go 1.26.5
 
 require (
-	github.com/amarnathdbg101-coder/gox v0.4.4
+	github.com/amarnathdbg101-coder/gox v0.6.3
 	github.com/aws/aws-sdk-go v1.49.6
 	github.com/go-chi/chi/v5 v5.3.2
 	github.com/go-playground/validator/v10 v10.25.0
